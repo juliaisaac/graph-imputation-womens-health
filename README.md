@@ -76,6 +76,137 @@ only a pipeline sanity check and do **not** establish imputation or pregnancy
 prediction performance on mcPHASES. The current workflow generates synthetic
 cycles in memory and does not download or require mcPHASES.
 
+### Local mcPHASES inventory and imputation scope
+
+The local-only inventory utility streams CSV members directly from the
+credentialed ZIP, without extracting or writing dataset contents:
+
+```sh
+python3 mcphases_inventory.py /path/to/mcphases.zip
+```
+
+Its JSON output contains schemas, inferred scalar types, row/null/zero counts,
+participant and interval totals, day-key coverage, repeated participant-day
+rows, and pairwise participant-interval-day overlap. It never outputs row
+samples or participant identifiers. Keep the output local; do not commit or
+share the dataset or derived inventory. The scanner temporarily holds
+participant/day keys in memory to calculate overlap and discards them at exit.
+Repeated day-key rows are counted, not deduplicated; they are expected for
+high-frequency and session-level tables. Sleep coverage is grouped by
+`sleep_start_day_in_study`.
+
+Daily coverage is calculated separately for each participant and study
+interval. It reports the observed day range and internal missing-day runs
+between the first and last observed day, along with aggregate coverage counts,
+percentages, and ranges. A missing day is a day with no row; a present row with
+all measurement fields null is counted separately. Explicit zero values remain
+observed values. These spans cannot establish leading/trailing omissions or
+days outside a participant's actual monitoring window because the exports do
+not define a complete expected-day calendar.
+The imputation workflow treats explicit nulls as unknown/unobserved, not zero;
+the export does not establish whether an individual null means nonresponse or
+not applicable.
+
+For `hormones_and_selfreport.csv`, inventory measurement-coverage counts exclude
+the derived `phase` field, consistent with the imputation analysis.
+
+On the supplied archive, the inventory found 23 CSVs, 42 participants in the
+daily self-report table, and 5,659 hormone/self-report day keys across 62
+participant-interval groups. There were 40 absent days inside the observed
+spans (40/5,699 day slots; 99.3% coverage), with internal gaps in 7 groups.
+Another 197 present rows had every imputation feature null even though the
+derived `phase` field was populated. This is why row presence and feature
+availability are counted separately. PDG was null in 67.1% of daily rows; LH
+and estrogen were null in about 5.7%; most self-report fields were null in
+about 41–44%. Three explicit zero values were observed for each of LH and
+estrogen.
+
+Representative internal missing-day rates within observed spans were 82/5,616
+for steps (1.5%), 85/5,528 for heart rate (1.5%), 463/5,589 for sleep (8.3%;
+grouped by sleep-start day), and 354/5,492 for wrist temperature (6.5%).
+High-rate tables contain repeated records per participant-day (including 63.1
+million heart-rate rows), so these day-key coverage figures are not row counts
+or a deduplication claim. The ZIP was scanned in place; none of its contents
+were added to this repository.
+All 210 pairings among the 21 daily-keyed tables had some shared
+participant/interval/day coverage; hormones/self-report and resting heart rate
+shared all 5,659 self-report day keys, while steps and distance shared 5,534.
+
+The existing synthetic binary autoencoder is not reused for these mixed
+measurements. The mcPHASES implementation below is an imputation-only
+participant-held-out reconstruction experiment. It reads only
+`hormones_and_selfreport.csv`, which already has one row per
+participant/interval/day in this archive; repeated high-rate wearable records
+are inventoried but not collapsed into arbitrary daily aggregates.
+
+Run the evaluation against the local credentialed archive:
+
+```sh
+python3 mcphases_imputation.py /path/to/mcphases.zip \
+  --folds 5 --seed 41 --mask-rate 0.2 --gnn-epochs 35 \
+  --embedding-dim 24
+```
+
+The command prints aggregate-only Markdown by default. `--format json` provides
+the same aggregate summary as JSON. It never writes per-participant predictions,
+identifiers, or dataset rows. Do not redirect output into the repository unless
+it is the reviewed, aggregate-only project report. Keep the ZIP and any local
+inventory output outside Git.
+
+The typed bipartite graph has participant-day record nodes and feature nodes.
+Each visible value creates a typed edge: hormones are nonnegative continuous
+values transformed with `log1p` and training-fold-only scaling; ordered
+self-report levels use ordinal ranks; flow color is nominal categorical.
+`phase` is deliberately excluded from both inputs and targets, and is not
+forecast. A shared record-node embedding aggregates messages from its observed
+feature neighbors; per-feature heads reconstruct masked values using continuous
+MSE or categorical cross-entropy. The graph ablation trains identical heads
+with message passing disabled. Additional comparators are fit-partition
+median/mode, within-participant temporal interpolation, temporal-only
+cross-participant neighbors, and a cross-feature participant-profile graph.
+
+Outer folds hold out whole participants, including all their study intervals.
+Normalization, category vocabularies, graph reference profiles, and learned
+weights are built using training participants only. In held-out participants,
+random-cell masking hides 20% of observed cells, random-day masking hides 20%
+of observed days, and block masking hides a contiguous span covering 20% of
+each participant/interval's observed day range. Hidden test values are excluded
+from profile edges, GNN input edges, and fit/normalization. Only artificially
+masked values that were originally observed are scored; true nulls and absent
+days are neither converted to zero nor treated as targets. Continuous metrics
+are MAE/RMSE, ordinal metrics are rank MAE/macro-F1/balanced accuracy, and
+nominal metrics are macro-F1/balanced accuracy. Metrics are first calculated
+within participant, then summarized by participant mean and sample standard
+deviation; folds do not receive equal weight if they contain different
+participant counts.
+
+Documented ordered response labels are mapped using the questionnaire's
+severity ordering; rare numeric symptom responses are interpreted on the same
+0–5 scale. This is an explicit assumption, and the archive does not provide
+complete expected monitoring windows. Scores on masked observed values test
+reconstruction under artificial missingness, not naturally unreported values
+or clinical utility. There are only 42 participants, sparse PDG observations,
+and no documented pregnancy outcome labels. The supplied `phase` field is not
+used as a target or predictor.
+
+The completed 5-fold run on the supplied archive contained 42 participants and
+5,659 daily rows. It hid 11,599–12,163 observed targets per masking scenario,
+depending on the pattern. In this run's primary metric (MAE, ordinal MAE, or
+macro-F1), within-participant temporal interpolation was best on all 17
+features for both random-cell and random-day masking. Block-mask results varied
+by feature; the heterogeneous GNN was not best on any feature in any masking
+scenario and was often similar to its no-message-passing ablation. These are
+reconstruction comparisons on artificial masks, not evidence that naturally
+missing values can be recovered. The full aggregate-only metrics and variability
+are in [`reports/mcphases-imputation-results.md`](reports/mcphases-imputation-results.md).
+Regenerate that report locally with:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" \
+  --folds 5 --seed 41 --mask-rate 0.2 --gnn-epochs 35 \
+  --embedding-dim 24 > reports/mcphases-imputation-results.md
+```
+
 ### Example multi-seed report
 
 The following report was produced with 600 synthetic patients per run, 30%

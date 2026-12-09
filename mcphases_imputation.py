@@ -1,0 +1,1120 @@
+#!/usr/bin/env python3
+"""Local-only cross-validated graph imputation for mcPHASES daily self-reports."""
+import argparse
+import csv
+import io
+import json
+import math
+from collections import Counter, defaultdict
+from itertools import chain
+from pathlib import Path
+from zipfile import ZipFile
+
+import numpy as np
+
+from mcphases_inventory import NULL_TOKENS, _study_day
+
+
+CONTINUOUS_FEATURES = ("lh", "estrogen", "pdg")
+NOMINAL_FEATURES = ("flow_color",)
+FLOW_VOLUME_ORDER = (
+    "Not at all",
+    "Spotting / Very Light",
+    "Light",
+    "Somewhat Light",
+    "Moderate",
+    "Somewhat Heavy",
+    "Heavy",
+    "Very Heavy",
+)
+ORDINAL_FEATURES = (
+    "flow_volume",
+    "appetite",
+    "exerciselevel",
+    "headaches",
+    "cramps",
+    "sorebreasts",
+    "fatigue",
+    "sleepissue",
+    "moodswing",
+    "stress",
+    "foodcravings",
+    "indigestion",
+    "bloating",
+)
+SELF_REPORT_FIELDS = (
+    *CONTINUOUS_FEATURES,
+    *ORDINAL_FEATURES,
+    "flow_color",
+)
+EXPECTED_COLUMNS = {
+    "id",
+    "study_interval",
+    "day_in_study",
+    *SELF_REPORT_FIELDS,
+}
+BASELINES = (
+    "training_median_mode",
+    "within_participant_temporal",
+    "temporal_graph_ablation",
+    "feature_profile_graph",
+    "heterogeneous_gnn",
+    "gnn_without_message_passing",
+)
+MASK_PATTERNS = ("random_cell", "random_day", "contiguous_day_block")
+NEIGHBOR_COUNT = 5
+MAX_TARGET_DAY_DISTANCE = 14
+DAY_DISTANCE_SCALE = 7.0
+
+
+def _is_missing(value):
+    return value is None or value.strip().casefold() in NULL_TOKENS
+
+
+def _feature_type(feature):
+    if feature in CONTINUOUS_FEATURES:
+        return "continuous"
+    if feature in NOMINAL_FEATURES:
+        return "categorical"
+    if feature in ORDINAL_FEATURES:
+        return "ordinal"
+    raise ValueError("unsupported mcPHASES feature")
+
+
+def _ordinal_value(feature, value):
+    """Convert documented ordered response levels to stable integer ranks."""
+    token = value.strip()
+    if feature == "flow_volume":
+        order = FLOW_VOLUME_ORDER
+        try:
+            return order.index(token)
+        except ValueError as exc:
+            raise ValueError("unknown flow_volume level") from exc
+
+    level = token.casefold()
+    levels = {
+        "not at all": 0,
+        "very low/little": 1,
+        "very low": 1,
+        "low": 2,
+        "moderate": 3,
+        "high": 4,
+        "very high": 5,
+    }
+    if level in levels:
+        return levels[level]
+    try:
+        numeric = float(token)
+    except ValueError as exc:
+        raise ValueError("unknown ordinal response level") from exc
+    if (
+        not math.isfinite(numeric)
+        or not numeric.is_integer()
+        or numeric < 0
+        or numeric > 5
+    ):
+        raise ValueError("ordinal numeric response must be an integer in 0-5")
+    return int(numeric)
+
+
+def _parse_value(feature, raw):
+    if _is_missing(raw):
+        return None
+    if feature in CONTINUOUS_FEATURES:
+        try:
+            value = float(raw)
+        except ValueError as exc:
+            raise ValueError("non-numeric hormone value") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("hormone value must be finite and nonnegative")
+        return value
+    if feature in ORDINAL_FEATURES:
+        return _ordinal_value(feature, raw)
+    return raw.strip()
+
+
+def load_daily_data(archive_path):
+    """Read only the daily self-report/hormone member into local memory."""
+    rows = []
+    seen_keys = set()
+    participants = set()
+    with ZipFile(archive_path) as archive:
+        members = [
+            member for member in archive.namelist()
+            if Path(member).name == "hormones_and_selfreport.csv"
+        ]
+        if len(members) != 1:
+            raise ValueError("ZIP must contain exactly one hormones_and_selfreport.csv")
+        with archive.open(members[0]) as binary:
+            text = io.TextIOWrapper(binary, encoding="utf-8-sig", newline="")
+            reader = csv.DictReader(text)
+            columns = set(reader.fieldnames or ())
+            missing_columns = EXPECTED_COLUMNS - columns
+            if missing_columns:
+                raise ValueError("daily self-report table is missing required columns")
+
+            for record in reader:
+                participant = record["id"].strip()
+                interval = record["study_interval"].strip()
+                day = _study_day(record["day_in_study"])
+                if not participant or not interval or day is None:
+                    raise ValueError("daily self-report table has a row without a valid day key")
+                key = (participant, interval, day)
+                if key in seen_keys:
+                    raise ValueError("daily self-report table has repeated participant-day keys")
+                seen_keys.add(key)
+                participants.add(participant)
+                values = {
+                    feature: _parse_value(feature, record.get(feature, ""))
+                    for feature in SELF_REPORT_FIELDS
+                }
+                rows.append({
+                    "participant": participant,
+                    "interval": interval,
+                    "day": day,
+                    "values": values,
+                })
+
+    if not rows:
+        raise ValueError("daily self-report table contains no valid participant-day rows")
+    rows.sort(key=lambda row: (row["participant"], row["interval"], row["day"]))
+    return {
+        "rows": rows,
+        "participant_count": len(participants),
+        "row_count": len(rows),
+    }
+
+
+def _present(value):
+    return value is not None
+
+
+def _group_rows(rows):
+    grouped = defaultdict(list)
+    for row_index, row in enumerate(rows):
+        grouped[(row["participant"], row["interval"])].append(row_index)
+    return grouped
+
+
+def make_mask(rows, pattern, rate, seed):
+    """Select observed cells to hide; null fields are never evaluation targets."""
+    if pattern not in MASK_PATTERNS:
+        raise ValueError("unsupported masking pattern")
+    if not 0 < rate < 1:
+        raise ValueError("mask rate must be strictly between zero and one")
+    rng = np.random.default_rng(seed)
+    hidden = set()
+
+    if pattern == "random_cell":
+        for row_index, row in enumerate(rows):
+            for feature, value in row["values"].items():
+                if _present(value) and rng.random() < rate:
+                    hidden.add((row_index, feature))
+        return hidden
+
+    for group_indices in _group_rows(rows).values():
+        if pattern == "random_day":
+            selected = [
+                row_index for row_index in group_indices
+                if rng.random() < rate
+            ]
+        else:
+            days = [rows[row_index]["day"] for row_index in group_indices]
+            start_day, end_day = min(days), max(days)
+            span = end_day - start_day + 1
+            block_length = max(1, min(span, round(span * rate)))
+            block_start = int(rng.integers(start_day, end_day - block_length + 2))
+            block_end = block_start + block_length
+            selected = [
+                row_index for row_index in group_indices
+                if block_start <= rows[row_index]["day"] < block_end
+            ]
+        for row_index in selected:
+            for feature, value in rows[row_index]["values"].items():
+                if _present(value):
+                    hidden.add((row_index, feature))
+    return hidden
+
+
+def _folds(participants, fold_count, seed):
+    if fold_count < 2 or fold_count > len(participants):
+        raise ValueError("fold count must be between 2 and participant count")
+    ordered = np.asarray(sorted(participants), dtype=object)
+    np.random.default_rng(seed).shuffle(ordered)
+    return [set(part) for part in np.array_split(ordered, fold_count)]
+
+
+def _fit_feature_statistics(rows, fit_indices):
+    stats = {}
+    for feature in SELF_REPORT_FIELDS:
+        kind = _feature_type(feature)
+        values = [
+            rows[index]["values"][feature]
+            for index in fit_indices
+            if _present(rows[index]["values"][feature])
+        ]
+        if kind == "continuous":
+            transformed = np.log1p(np.asarray(values, dtype=np.float64))
+            spread = float(np.std(transformed)) if len(transformed) else 0.0
+            stats[feature] = {
+                "mean": float(np.mean(transformed)) if len(transformed) else 0.0,
+                "scale": spread if spread > 1e-8 else 1.0,
+                "median": float(np.median(values)) if values else 0.0,
+                "max": float(np.max(values)) if values else 0.0,
+            }
+        elif kind == "ordinal":
+            stats[feature] = {
+                "median": float(np.median(values)) if values else 0.0,
+                "scale": 5.0 if feature != "flow_volume" else float(len(FLOW_VOLUME_ORDER) - 1),
+            }
+        else:
+            stats[feature] = {"mode": _mode(values)}
+    return stats
+
+
+def _mode(values, weights=None):
+    counts = Counter()
+    if weights is None:
+        counts.update(values)
+    else:
+        for value, weight in zip(values, weights):
+            counts[value] += float(weight)
+    if not counts:
+        return None
+    best = max(counts.values())
+    return min((value for value, count in counts.items() if count == best), key=str)
+
+
+def _global_prediction(feature, fit_rows):
+    values = [
+        row["values"][feature]
+        for row in fit_rows
+        if _present(row["values"][feature])
+    ]
+    kind = _feature_type(feature)
+    if not values:
+        return None
+    if kind == "continuous":
+        return float(np.median(values))
+    if kind == "ordinal":
+        max_rank = 7 if feature == "flow_volume" else 5
+        return int(np.clip(np.rint(np.median(values)), 0, max_rank))
+    return _mode(values)
+
+
+def _profile_value(feature, values):
+    if not values:
+        return None
+    if _feature_type(feature) == "categorical":
+        return _mode(values)
+    return float(np.median(values))
+
+
+def _build_profiles(rows, row_indices, hidden, exclude_hidden):
+    group_rows = defaultdict(list)
+    for row_index in row_indices:
+        row = rows[row_index]
+        group_rows[(row["participant"], row["interval"])].append(row_index)
+    profiles = {}
+    for group, group_indices in group_rows.items():
+        profile = {}
+        for feature in SELF_REPORT_FIELDS:
+            values = []
+            for row_index in group_indices:
+                if exclude_hidden and (row_index, feature) in hidden:
+                    continue
+                value = rows[row_index]["values"][feature]
+                if _present(value):
+                    values.append(value)
+            profile[feature] = _profile_value(feature, values)
+        profiles[group] = profile
+    return profiles
+
+
+def _profile_distance(feature, left, right, stats):
+    if left is None or right is None:
+        return None
+    kind = _feature_type(feature)
+    if kind == "categorical":
+        return 0.0 if left == right else 1.0
+    if kind == "ordinal":
+        return min(1.0, abs(float(left) - float(right)) / stats[feature]["scale"])
+    left_log = math.log1p(float(left))
+    right_log = math.log1p(float(right))
+    return min(1.0, abs(left_log - right_log) / (3.0 * stats[feature]["scale"]))
+
+
+def _profile_similarity(query, reference, target_feature, stats):
+    distances = [
+        distance
+        for feature in SELF_REPORT_FIELDS
+        if feature != target_feature
+        for distance in [_profile_distance(
+            feature, query.get(feature), reference.get(feature), stats
+        )]
+        if distance is not None
+    ]
+    if not distances:
+        return 0.0
+    return math.exp(-float(np.mean(distances)))
+
+
+def _group_observed_values(rows, row_indices, hidden, feature):
+    values = defaultdict(list)
+    for row_index in row_indices:
+        if (row_index, feature) in hidden:
+            continue
+        value = rows[row_index]["values"][feature]
+        if _present(value):
+            values[rows[row_index]["day"]].append(value)
+    return values
+
+
+def _temporal_prediction(rows, group_indices, hidden, row_index, feature, fallback):
+    day = rows[row_index]["day"]
+    values_by_day = _group_observed_values(rows, group_indices, hidden, feature)
+    points = sorted(
+        (observed_day, _profile_value(feature, values))
+        for observed_day, values in values_by_day.items()
+    )
+    if not points:
+        return fallback
+    before = [point for point in points if point[0] < day]
+    after = [point for point in points if point[0] > day]
+    kind = _feature_type(feature)
+    if kind in {"continuous", "ordinal"} and before and after:
+        left_day, left_value = before[-1]
+        right_day, right_value = after[0]
+        fraction = (day - left_day) / (right_day - left_day)
+        prediction = float(left_value) + fraction * (float(right_value) - float(left_value))
+        if kind == "ordinal":
+            prediction = float(np.clip(np.rint(prediction), 0, 7 if feature == "flow_volume" else 5))
+        return prediction
+
+    nearest_distance = min(abs(observed_day - day) for observed_day, _ in points)
+    nearest_values = [
+        value for observed_day, value in points
+        if abs(observed_day - day) == nearest_distance
+    ]
+    if kind == "categorical":
+        return _mode(nearest_values)
+    return float(np.median(nearest_values))
+
+
+def _reference_graph_prediction(
+    rows, row_index, feature, query_profile,
+    reference_profiles, fit_groups, stats, use_feature_graph,
+):
+    query = rows[row_index]
+    target_day = query["day"]
+    group_weights = []
+    for group, profile in reference_profiles.items():
+        similarity = (
+            _profile_similarity(query_profile, profile, feature, stats)
+            if use_feature_graph
+            else 1.0
+        )
+        if similarity > 0:
+            group_weights.append((group, similarity))
+    group_weights.sort(key=lambda item: (-item[1], str(item[0])))
+    if use_feature_graph and group_weights:
+        cutoff = group_weights[min(NEIGHBOR_COUNT, len(group_weights)) - 1][1]
+        group_weights = [
+            item for item in group_weights if item[1] >= cutoff - 1e-12
+        ]
+
+    candidate_values = []
+    candidate_weights = []
+    for group, similarity in group_weights:
+        day_values = _group_observed_values(rows, fit_groups[group], set(), feature)
+        if not day_values:
+            continue
+        nearest = min(abs(day - target_day) for day in day_values)
+        if nearest > MAX_TARGET_DAY_DISTANCE:
+            continue
+        for day, values in day_values.items():
+            if abs(day - target_day) == nearest:
+                for value in values:
+                    candidate_values.append(value)
+                    candidate_weights.append(
+                        similarity * math.exp(-nearest / DAY_DISTANCE_SCALE)
+                    )
+
+    if not candidate_values:
+        return None
+    kind = _feature_type(feature)
+    if kind == "categorical":
+        return _mode(candidate_values, candidate_weights)
+    if kind == "ordinal":
+        ordered = sorted(zip(candidate_values, candidate_weights), key=lambda item: item[0])
+        halfway = sum(weight for _, weight in ordered) / 2.0
+        cumulative = 0.0
+        for value, weight in ordered:
+            cumulative += weight
+            if cumulative >= halfway:
+                return float(value)
+        return float(ordered[-1][0])
+    transformed = np.log1p(np.asarray(candidate_values, dtype=np.float64))
+    weights = np.asarray(candidate_weights, dtype=np.float64)
+    return float(np.expm1(np.average(transformed, weights=weights)))
+
+
+class HeterogeneousGraphImputer:
+    """Masked bipartite GNN with daily-record and typed-feature node types."""
+
+    def __init__(
+        self, fit_rows, embedding_dim=24, seed=0, learning_rate=0.01,
+        message_passing=True,
+    ):
+        if embedding_dim < 1:
+            raise ValueError("embedding_dim must be positive")
+        if learning_rate <= 0:
+            raise ValueError("learning_rate must be positive")
+        if not fit_rows:
+            raise ValueError("fit_rows must not be empty")
+        self.fit_rows = fit_rows
+        self.embedding_dim = embedding_dim
+        self.learning_rate = learning_rate
+        self.message_passing = message_passing
+        self.stats = _fit_feature_statistics(fit_rows, range(len(fit_rows)))
+        self.category_levels = {
+            feature: sorted({
+                row["values"][feature]
+                for row in fit_rows
+                if _present(row["values"][feature])
+            })
+            for feature in NOMINAL_FEATURES
+        }
+        self.category_index = {
+            feature: {value: index for index, value in enumerate(levels)}
+            for feature, levels in self.category_levels.items()
+        }
+        rng = np.random.default_rng(seed)
+        feature_count = len(SELF_REPORT_FIELDS)
+        scale = 1.0 / math.sqrt(embedding_dim)
+        self.feature_embeddings = rng.normal(
+            0, scale, size=(feature_count, embedding_dim)
+        )
+        self.value_embeddings = rng.normal(
+            0, scale, size=(feature_count, embedding_dim)
+        )
+        self.category_embeddings = {
+            feature: rng.normal(
+                0, scale, size=(max(1, len(self.category_levels[feature])), embedding_dim)
+            )
+            for feature in NOMINAL_FEATURES
+        }
+        self.readout_weights = {}
+        self.readout_biases = {}
+        for feature in SELF_REPORT_FIELDS:
+            kind = _feature_type(feature)
+            if kind == "continuous":
+                output_count = 1
+            elif kind == "ordinal":
+                output_count = 8 if feature == "flow_volume" else 6
+            else:
+                output_count = max(1, len(self.category_levels[feature]))
+            self.readout_weights[feature] = rng.normal(
+                0, scale * 0.1, size=(embedding_dim, output_count)
+            )
+            self.readout_biases[feature] = np.zeros(output_count)
+        self.training_epochs = 0
+
+    def _encode_rows(self, rows):
+        row_count = len(rows)
+        feature_count = len(SELF_REPORT_FIELDS)
+        numeric_inputs = np.zeros((row_count, feature_count), dtype=np.float64)
+        category_inputs = np.full((row_count, feature_count), -1, dtype=np.int64)
+        edge_mask = np.zeros((row_count, feature_count), dtype=bool)
+        target_values = np.zeros((row_count, feature_count), dtype=np.float64)
+        target_codes = np.full((row_count, feature_count), -1, dtype=np.int64)
+        target_mask = np.zeros((row_count, feature_count), dtype=bool)
+
+        for row_index, row in enumerate(rows):
+            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+                value = row["values"][feature]
+                if not _present(value):
+                    continue
+                kind = _feature_type(feature)
+                if kind == "categorical":
+                    category = self.category_index[feature].get(value)
+                    if category is None:
+                        continue
+                    category_inputs[row_index, feature_index] = category
+                    target_codes[row_index, feature_index] = category
+                elif kind == "continuous":
+                    transformed = math.log1p(float(value))
+                    stat = self.stats[feature]
+                    target_values[row_index, feature_index] = (
+                        (transformed - stat["mean"]) / stat["scale"]
+                    )
+                    numeric_inputs[row_index, feature_index] = (
+                        (transformed - stat["mean"]) / stat["scale"]
+                    )
+                else:
+                    target_values[row_index, feature_index] = float(value)
+                    numeric_inputs[row_index, feature_index] = (
+                        float(value) / self.stats[feature]["scale"]
+                    )
+                    target_codes[row_index, feature_index] = int(round(float(value)))
+                edge_mask[row_index, feature_index] = True
+                target_mask[row_index, feature_index] = True
+        return (
+            numeric_inputs,
+            category_inputs,
+            edge_mask,
+            target_values,
+            target_codes,
+            target_mask,
+        )
+
+    def _encode_graph(self, numeric_inputs, category_inputs, edge_mask):
+        row_count = numeric_inputs.shape[0]
+        feature_count = len(SELF_REPORT_FIELDS)
+        messages = np.zeros(
+            (row_count, feature_count, self.embedding_dim), dtype=np.float64
+        )
+        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            observed = edge_mask[:, feature_index]
+            if not observed.any():
+                continue
+            if _feature_type(feature) == "categorical":
+                messages[observed, feature_index] = self.category_embeddings[feature][
+                    category_inputs[observed, feature_index]
+                ]
+            else:
+                values = numeric_inputs[observed, feature_index, None]
+                messages[observed, feature_index] = (
+                    self.feature_embeddings[feature_index]
+                    + values * self.value_embeddings[feature_index]
+                )
+        counts = np.maximum(edge_mask.sum(axis=1), 1)
+        state = messages.sum(axis=1) / np.sqrt(counts[:, None])
+        if self.message_passing:
+            state = np.tanh(state)
+        else:
+            state.fill(0)
+        return state
+
+    @staticmethod
+    def _softmax(logits):
+        shifted = logits - np.max(logits, axis=1, keepdims=True)
+        exponentials = np.exp(shifted)
+        return exponentials / np.maximum(exponentials.sum(axis=1, keepdims=True), 1e-12)
+
+    def fit(self, epochs=35, mask_rate=0.2):
+        if epochs < 1:
+            raise ValueError("epochs must be positive")
+        if not 0 < mask_rate < 1:
+            raise ValueError("mask_rate must be strictly between zero and one")
+        rng = np.random.default_rng(2027)
+        (
+            numeric_inputs,
+            category_inputs,
+            observed_mask,
+            target_values,
+            target_codes,
+            target_mask,
+        ) = self._encode_rows(self.fit_rows)
+        if not target_mask.any():
+            raise ValueError("training split has no observed feature values")
+        for epoch in range(max(1, epochs)):
+            artificial_targets = observed_mask & (
+                rng.random(observed_mask.shape) < mask_rate
+            )
+            for row_index in range(len(self.fit_rows)):
+                observed_features = np.flatnonzero(observed_mask[row_index])
+                if not len(observed_features):
+                    continue
+                if not artificial_targets[row_index].any():
+                    artificial_targets[row_index, rng.choice(observed_features)] = True
+                visible_features = observed_features[
+                    ~artificial_targets[row_index, observed_features]
+                ]
+                if len(observed_features) > 1 and not len(visible_features):
+                    keep_index = int(rng.choice(observed_features))
+                    artificial_targets[row_index, keep_index] = False
+
+            visible_mask = observed_mask & ~artificial_targets
+            state = self._encode_graph(numeric_inputs, category_inputs, visible_mask)
+            row_count = len(self.fit_rows)
+            state_gradient = np.zeros_like(state)
+            weight_gradients = {
+                feature: np.zeros_like(self.readout_weights[feature])
+                for feature in SELF_REPORT_FIELDS
+            }
+            bias_gradients = {
+                feature: np.zeros_like(self.readout_biases[feature])
+                for feature in SELF_REPORT_FIELDS
+            }
+            active_features = [
+                feature for index, feature in enumerate(SELF_REPORT_FIELDS)
+                if artificial_targets[:, index].any()
+            ]
+            if not active_features:
+                continue
+
+            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+                selected = artificial_targets[:, feature_index]
+                if not selected.any():
+                    continue
+                kind = _feature_type(feature)
+                logits = state @ self.readout_weights[feature] + self.readout_biases[feature]
+                if kind == "continuous":
+                    delta = np.zeros(row_count, dtype=np.float64)
+                    delta[selected] = (
+                        logits[selected, 0] - target_values[selected, feature_index]
+                    ) / int(selected.sum()) / len(active_features)
+                    weight_gradients[feature][:, 0] = state.T @ delta
+                    bias_gradients[feature][0] = delta.sum()
+                    state_gradient += delta[:, None] * self.readout_weights[feature][:, 0]
+                else:
+                    probabilities = self._softmax(logits)
+                    delta = np.zeros_like(probabilities)
+                    selected_indices = np.flatnonzero(selected)
+                    delta[selected_indices] = probabilities[selected_indices]
+                    delta[selected_indices, target_codes[selected, feature_index]] -= 1.0
+                    delta /= int(selected.sum()) * len(active_features)
+                    weight_gradients[feature] = state.T @ delta
+                    bias_gradients[feature] = delta.sum(axis=0)
+                    state_gradient += delta @ self.readout_weights[feature].T
+
+            if self.message_passing:
+                state_gradient *= 1.0 - state * state
+            else:
+                state_gradient.fill(0)
+            counts = np.maximum(visible_mask.sum(axis=1), 1)
+            normalized_gradient = state_gradient / np.sqrt(counts[:, None])
+            feature_gradient = np.zeros_like(self.feature_embeddings)
+            value_gradient = np.zeros_like(self.value_embeddings)
+            category_gradients = {
+                feature: np.zeros_like(self.category_embeddings[feature])
+                for feature in NOMINAL_FEATURES
+            }
+            if self.message_passing:
+                for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+                    selected = visible_mask[:, feature_index]
+                    if not selected.any():
+                        continue
+                    row_gradient = normalized_gradient[selected]
+                    if _feature_type(feature) == "categorical":
+                        np.add.at(
+                            category_gradients[feature],
+                            category_inputs[selected, feature_index],
+                            row_gradient,
+                        )
+                    else:
+                        feature_gradient[feature_index] = row_gradient.sum(axis=0)
+                        value_gradient[feature_index] = (
+                            row_gradient * numeric_inputs[selected, feature_index, None]
+                        ).sum(axis=0)
+
+            parameters = [
+                ("feature_embeddings", self.feature_embeddings, feature_gradient),
+                ("value_embeddings", self.value_embeddings, value_gradient),
+            ]
+            parameters.extend(
+                (f"category:{feature}", self.category_embeddings[feature],
+                 category_gradients[feature])
+                for feature in NOMINAL_FEATURES
+            )
+            parameters.extend(
+                (f"readout:{feature}", self.readout_weights[feature],
+                 weight_gradients[feature])
+                for feature in SELF_REPORT_FIELDS
+            )
+            parameters.extend(
+                (f"bias:{feature}", self.readout_biases[feature],
+                 bias_gradients[feature])
+                for feature in SELF_REPORT_FIELDS
+            )
+            if epoch == 0:
+                moments = {
+                    name: (np.zeros_like(parameter), np.zeros_like(parameter))
+                    for name, parameter, _ in parameters
+                }
+            for name, parameter, gradient in parameters:
+                first, second = moments[name]
+                first[:] = 0.9 * first + 0.1 * gradient
+                second[:] = 0.999 * second + 0.001 * gradient ** 2
+                corrected_first = first / (1.0 - 0.9 ** (epoch + 1))
+                corrected_second = second / (1.0 - 0.999 ** (epoch + 1))
+                parameter -= self.learning_rate * corrected_first / (
+                    np.sqrt(corrected_second) + 1e-8
+                )
+            self.training_epochs = epoch + 1
+        return self
+
+    def predict(self, rows, hidden=()):
+        (
+            numeric_inputs,
+            category_inputs,
+            observed_mask,
+            _,
+            _,
+            _,
+        ) = self._encode_rows(rows)
+        visible_mask = observed_mask.copy()
+        for row_index, feature in hidden:
+            if feature in SELF_REPORT_FIELDS:
+                visible_mask[row_index, SELF_REPORT_FIELDS.index(feature)] = False
+        state = self._encode_graph(numeric_inputs, category_inputs, visible_mask)
+        predictions = []
+        for row_index in range(len(rows)):
+            row_predictions = {}
+            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+                logits = (
+                    state[row_index:row_index + 1] @ self.readout_weights[feature]
+                    + self.readout_biases[feature]
+                )
+                kind = _feature_type(feature)
+                if kind == "continuous":
+                    transformed = (
+                        logits[0, 0] * self.stats[feature]["scale"]
+                        + self.stats[feature]["mean"]
+                    )
+                    transformed = float(np.clip(
+                        transformed,
+                        0.0,
+                        math.log1p(self.stats[feature]["max"]),
+                    ))
+                    row_predictions[feature] = float(np.expm1(transformed))
+                elif kind == "ordinal":
+                    row_predictions[feature] = int(np.argmax(logits[0]))
+                else:
+                    category = int(np.argmax(logits[0]))
+                    levels = self.category_levels[feature]
+                    row_predictions[feature] = levels[category] if levels else None
+            predictions.append(row_predictions)
+        return predictions
+
+
+def _balanced_accuracy(actual, predicted):
+    recalls = []
+    for label in set(actual):
+        positions = [index for index, value in enumerate(actual) if value == label]
+        recalls.append(sum(predicted[index] == label for index in positions) / len(positions))
+    return float(np.mean(recalls)) if recalls else None
+
+
+def _macro_f1(actual, predicted):
+    labels = set(actual) | set(predicted)
+    scores = []
+    for label in labels:
+        true_positive = sum(a == label and p == label for a, p in zip(actual, predicted))
+        false_positive = sum(a != label and p == label for a, p in zip(actual, predicted))
+        false_negative = sum(a == label and p != label for a, p in zip(actual, predicted))
+        denominator = 2 * true_positive + false_positive + false_negative
+        scores.append(2 * true_positive / denominator if denominator else 0.0)
+    return float(np.mean(scores)) if scores else None
+
+
+def _participant_metrics(feature, actual, predicted):
+    kind = _feature_type(feature)
+    if kind == "continuous":
+        errors = np.asarray(predicted, dtype=np.float64) - np.asarray(actual, dtype=np.float64)
+        return {
+            "mae": float(np.mean(np.abs(errors))),
+            "rmse": float(np.sqrt(np.mean(errors ** 2))),
+        }
+    if kind == "ordinal":
+        return {
+            "ordinal_mae": float(np.mean(np.abs(
+                np.asarray(predicted, dtype=np.float64)
+                - np.asarray(actual, dtype=np.float64)
+            ))),
+            "macro_f1": _macro_f1(actual, predicted),
+            "balanced_accuracy": _balanced_accuracy(actual, predicted),
+        }
+    return {
+        "macro_f1": _macro_f1(actual, predicted),
+        "balanced_accuracy": _balanced_accuracy(actual, predicted),
+    }
+
+
+def _aggregate_participant_metrics(records, feature):
+    by_participant = defaultdict(lambda: {"actual": [], "predicted": [], "targets": 0})
+    for participant, actual, predicted in records:
+        group = by_participant[participant]
+        group["actual"].append(actual)
+        group["predicted"].append(predicted)
+        group["targets"] += 1
+    participant_metrics = [
+        _participant_metrics(feature, group["actual"], group["predicted"])
+        for group in by_participant.values()
+    ]
+    metric_names = sorted(set(chain.from_iterable(
+        metrics.keys() for metrics in participant_metrics
+    )))
+    return {
+        "participants": len(participant_metrics),
+        "targets": sum(group["targets"] for group in by_participant.values()),
+        "metrics": {
+            metric: {
+                "mean": float(np.mean(values)),
+                "std": float(np.std(values, ddof=1)) if len(values) > 1 else 0.0,
+            }
+            for metric in metric_names
+            for values in [[item[metric] for item in participant_metrics if metric in item]]
+            if values
+        },
+    }
+
+
+def run_cross_validation(
+    archive_path, folds=5, seed=41, mask_rate=0.2, gnn_epochs=35,
+    embedding_dim=24,
+):
+    """Evaluate train-only imputers on participant-held-out masked observations."""
+    if not 0 < mask_rate < 1:
+        raise ValueError("mask_rate must be strictly between zero and one")
+    if gnn_epochs < 1:
+        raise ValueError("gnn_epochs must be positive")
+    if embedding_dim < 1:
+        raise ValueError("embedding_dim must be positive")
+    dataset = load_daily_data(archive_path)
+    rows = dataset["rows"]
+    participants = sorted({row["participant"] for row in rows})
+    test_folds = _folds(participants, folds, seed)
+    all_group_rows = _group_rows(rows)
+    results = {
+        pattern: {
+            baseline: {feature: [] for feature in SELF_REPORT_FIELDS}
+            for baseline in BASELINES
+        }
+        for pattern in MASK_PATTERNS
+    }
+    hidden_counts = {pattern: Counter() for pattern in MASK_PATTERNS}
+
+    for fold_number, test_participants in enumerate(test_folds):
+        fit_indices = [
+            index for index, row in enumerate(rows)
+            if row["participant"] not in test_participants
+        ]
+        test_indices = [
+            index for index, row in enumerate(rows)
+            if row["participant"] in test_participants
+        ]
+        fit_rows = [rows[index] for index in fit_indices]
+        fit_indices_by_group = defaultdict(list)
+        for index in fit_indices:
+            row = rows[index]
+            fit_indices_by_group[(row["participant"], row["interval"])].append(index)
+        fit_groups = dict(fit_indices_by_group)
+        train_stats = _fit_feature_statistics(rows, fit_indices)
+        reference_profiles = _build_profiles(rows, fit_indices, set(), False)
+        gnn = HeterogeneousGraphImputer(
+            fit_rows,
+            embedding_dim=embedding_dim,
+            seed=seed + fold_number,
+        ).fit(epochs=gnn_epochs, mask_rate=mask_rate)
+        graph_ablation = HeterogeneousGraphImputer(
+            fit_rows,
+            embedding_dim=embedding_dim,
+            seed=seed + fold_number,
+            message_passing=False,
+        ).fit(epochs=gnn_epochs, mask_rate=mask_rate)
+        test_rows = [rows[index] for index in test_indices]
+        test_local_indices = {index: local for local, index in enumerate(test_indices)}
+        test_index_set = set(test_indices)
+        test_groups = {
+            group: [index for index in indices if index in test_index_set]
+            for group, indices in all_group_rows.items()
+        }
+
+        for pattern_number, pattern in enumerate(MASK_PATTERNS):
+            hidden = make_mask(
+                rows,
+                pattern,
+                mask_rate,
+                seed + fold_number * 1009 + pattern_number * 100003,
+            )
+            target_indices = [
+                index for index in test_indices
+                if any((index, feature) in hidden for feature in SELF_REPORT_FIELDS)
+            ]
+            local_hidden = {
+                (test_local_indices[index], feature)
+                for index, feature in hidden
+                if index in test_local_indices
+            }
+            gnn_predictions = gnn.predict(test_rows, local_hidden)
+            graph_ablation_predictions = graph_ablation.predict(test_rows, local_hidden)
+            query_profiles = _build_profiles(rows, test_indices, hidden, True)
+            global_predictions = {
+                feature: _global_prediction(feature, fit_rows)
+                for feature in SELF_REPORT_FIELDS
+            }
+            for row_index in target_indices:
+                row = rows[row_index]
+                group = (row["participant"], row["interval"])
+                query_profile = query_profiles[group]
+                for feature in SELF_REPORT_FIELDS:
+                    if (row_index, feature) not in hidden:
+                        continue
+                    actual = row["values"][feature]
+                    hidden_counts[pattern][feature] += 1
+                    global_prediction = global_predictions[feature]
+                    if global_prediction is None:
+                        continue
+
+                    temporal_prediction = _temporal_prediction(
+                        rows,
+                        test_groups[group],
+                        hidden,
+                        row_index,
+                        feature,
+                        global_prediction,
+                    )
+                    profile_without_target = dict(query_profile)
+                    profile_without_target[feature] = None
+                    profile_graph_prediction = _reference_graph_prediction(
+                        rows, row_index, feature,
+                        profile_without_target, reference_profiles, fit_groups,
+                        train_stats, use_feature_graph=True,
+                    )
+                    temporal_graph_prediction = _reference_graph_prediction(
+                        rows, row_index, feature,
+                        profile_without_target, reference_profiles, fit_groups,
+                        train_stats, use_feature_graph=False,
+                    )
+                    predictions = {
+                        "training_median_mode": global_prediction,
+                        "within_participant_temporal": temporal_prediction,
+                        "temporal_graph_ablation": (
+                            temporal_graph_prediction
+                            if temporal_graph_prediction is not None else global_prediction
+                        ),
+                        "feature_profile_graph": (
+                            profile_graph_prediction
+                            if profile_graph_prediction is not None else global_prediction
+                        ),
+                        "heterogeneous_gnn": gnn_predictions[
+                            test_local_indices[row_index]
+                        ][feature],
+                        "gnn_without_message_passing": graph_ablation_predictions[
+                            test_local_indices[row_index]
+                        ][feature],
+                    }
+                    for baseline, predicted in predictions.items():
+                        results[pattern][baseline][feature].append(
+                            (row["participant"], actual, predicted)
+                        )
+
+    summary = {
+        "evaluation": {
+            "participant_count": dataset["participant_count"],
+            "row_count": dataset["row_count"],
+            "folds": folds,
+            "mask_rate": mask_rate,
+            "seed": seed,
+            "gnn_epochs": gnn_epochs,
+            "embedding_dim": embedding_dim,
+            "scored_observed_targets_only": True,
+            "participant_level_split": True,
+            "aggregation": "mean and sample standard deviation across participants",
+            "prediction_labels": "none",
+        },
+        "patterns": {},
+    }
+    for pattern in MASK_PATTERNS:
+        pattern_summary = {
+            "hidden_target_counts": dict(hidden_counts[pattern]),
+            "baselines": {},
+        }
+        for baseline in BASELINES:
+            pattern_summary["baselines"][baseline] = {
+                feature: _aggregate_participant_metrics(
+                    results[pattern][baseline][feature], feature
+                )
+                for feature in SELF_REPORT_FIELDS
+            }
+        summary["patterns"][pattern] = pattern_summary
+    return summary
+
+
+def to_markdown(summary):
+    """Format aggregate-only metrics without exposing any row-level state."""
+    metadata = summary["evaluation"]
+    lines = [
+        "# mcPHASES daily self-report imputation",
+        "",
+        "Aggregate-only participant-held-out evaluation; no participant identifiers "
+        "or per-participant results are emitted.",
+        "",
+        f"- Participants: {metadata['participant_count']}",
+        f"- Daily rows: {metadata['row_count']}",
+        f"- Participant-level folds: {metadata['folds']}",
+        f"- Mask rate: {metadata['mask_rate']:.0%}",
+        f"- Seed: {metadata['seed']}; GNN epochs: {metadata['gnn_epochs']}; "
+        f"embedding dimension: {metadata['embedding_dim']}",
+        "- Metrics are first calculated per participant, then summarized as mean ± "
+        "sample standard deviation across participants.",
+        "- Compared methods: training median/mode, within-participant temporal "
+        "interpolation, temporal-only graph, feature-profile graph, heterogeneous "
+        "GNN, and GNN without message passing.",
+        "- Targets are observed cells masked synthetically; null and absent values "
+        "are not treated as zeros or scored.",
+        "- `phase` is excluded as both predictor and target. No outcome or "
+        "pregnancy prediction is performed.",
+        "",
+    ]
+    for pattern, result in summary["patterns"].items():
+        lines.extend([
+            f"## {pattern.replace('_', ' ').title()}",
+            "",
+            "| Feature | Type | Targets | Participants | Baseline | Metrics |",
+            "|---|---|---:|---:|---|---|",
+        ])
+        for feature in SELF_REPORT_FIELDS:
+            for baseline in BASELINES:
+                stats = result["baselines"][baseline][feature]
+                metric_text = "; ".join(
+                    f"{name}: {values['mean']:.4g} ± {values['std']:.4g}"
+                    for name, values in stats["metrics"].items()
+                ) or "n/a"
+                lines.append(
+                    f"| `{feature}` | {_feature_type(feature)} | "
+                    f"{stats['targets']} | {stats['participants']} | "
+                    f"{baseline} | {metric_text} |"
+                )
+        lines.extend([
+            "",
+            "Targets hidden for scoring by feature: "
+            + ", ".join(
+                f"`{feature}` {count}"
+                for feature, count in result["hidden_target_counts"].items()
+            ),
+            "",
+        ])
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run local participant-held-out mcPHASES imputation evaluation."
+    )
+    parser.add_argument("archive", type=Path, help="Local credentialed mcPHASES ZIP")
+    parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--mask-rate", type=float, default=0.2)
+    parser.add_argument("--gnn-epochs", type=int, default=35)
+    parser.add_argument("--embedding-dim", type=int, default=24)
+    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    args = parser.parse_args()
+    summary = run_cross_validation(
+        args.archive,
+        folds=args.folds,
+        seed=args.seed,
+        mask_rate=args.mask_rate,
+        gnn_epochs=args.gnn_epochs,
+        embedding_dim=args.embedding_dim,
+    )
+    if args.format == "json":
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        print(to_markdown(summary))
+
+
+if __name__ == "__main__":
+    main()
