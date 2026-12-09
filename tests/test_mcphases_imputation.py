@@ -18,7 +18,9 @@ from mcphases_imputation import (
     _feature_type,
     _fit_feature_statistics,
     _folds,
+    _participant_neighbors,
     _profile_similarity,
+    _temporal_neighbors,
     load_daily_data,
     make_mask,
     run_cross_validation,
@@ -119,6 +121,88 @@ class McphasesImputationTests(unittest.TestCase):
         for index, fold in enumerate(folds):
             self.assertFalse(any(fold & other for other in folds[index + 1:]))
 
+    def test_participant_peer_links_use_visible_profiles_and_fit_only_references(self):
+        rows = [
+            {
+                "participant": participant,
+                "interval": "Interval 1",
+                "day": day,
+                "values": {
+                    feature: (
+                        float(day + participant_index)
+                        if _feature_type(feature) == "continuous"
+                        else 3.0 if _feature_type(feature) == "ordinal"
+                        else "same" if participant_index % 2 == 0 else "different"
+                    )
+                    for feature in SELF_REPORT_FIELDS
+                },
+            }
+            for participant_index, participant in enumerate(
+                ("fit-a", "fit-b", "test-a", "test-b")
+            )
+            for day in (1, 2)
+        ]
+        visible = np.ones((len(rows), len(SELF_REPORT_FIELDS)), dtype=bool)
+        target_index = next(
+            index for index, row in enumerate(rows)
+            if row["participant"] == "test-a" and row["day"] == 1
+        )
+        feature_index = SELF_REPORT_FIELDS.index("lh")
+        visible[target_index, feature_index] = False
+        fit_indices = [
+            index for index, row in enumerate(rows)
+            if row["participant"] in {"fit-a", "fit-b"}
+        ]
+        stats = _fit_feature_statistics(rows, fit_indices)
+        before = _participant_neighbors(
+            rows, visible, stats, fit_participants={"fit-a", "fit-b"}
+        )
+        rows[target_index]["values"]["lh"] = 1_000_000.0
+        after = _participant_neighbors(
+            rows, visible, stats, fit_participants={"fit-a", "fit-b"}
+        )
+
+        self.assertEqual(before, after)
+        for participant in ("test-a", "test-b"):
+            self.assertTrue(after[participant])
+            self.assertTrue(all(
+                neighbor in {"fit-a", "fit-b"}
+                for neighbor, _ in after[participant]
+            ))
+        self.assertTrue(all(
+            neighbor in {"fit-a", "fit-b"}
+            for participant in ("fit-a", "fit-b")
+            for neighbor, _ in after[participant]
+        ))
+
+    def test_temporal_edges_never_bridge_calendar_gaps_or_groups(self):
+        rows = [
+            {"participant": "p1", "interval": "a", "day": day}
+            for day in (1, 2, 4)
+        ] + [
+            {"participant": "p1", "interval": "b", "day": 3},
+            {"participant": "p2", "interval": "a", "day": 3},
+        ]
+        neighbors = _temporal_neighbors(rows)
+        self.assertEqual(neighbors[0], [1])
+        self.assertEqual(neighbors[1], [0])
+        self.assertEqual(neighbors[2], [])
+        self.assertEqual(neighbors[3], [])
+        self.assertEqual(neighbors[4], [])
+
+    def test_split_assignment_is_independent_of_masked_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "fixture.zip"
+            _fixture_archive(archive_path, participant_count=8, days=4)
+            rows = load_daily_data(archive_path)["rows"]
+        participants_before = {row["participant"] for row in rows}
+        splits_before = _folds(participants_before, fold_count=4, seed=19)
+        row = rows[0]
+        row["values"]["lh"] = 1_000_000.0
+        participants_after = {row["participant"] for row in rows}
+        splits_after = _folds(participants_after, fold_count=4, seed=19)
+        self.assertEqual(splits_before, splits_after)
+
     def test_test_targets_do_not_change_fit_normalization_or_query_profile(self):
         rows = [
             {
@@ -147,6 +231,35 @@ class McphasesImputationTests(unittest.TestCase):
         self.assertEqual(before_stats, after_stats)
         self.assertEqual(before_profile, after_profile)
         self.assertIsNone(after_profile[("participant-3", "Interval 1")]["lh"])
+
+    def test_artificial_training_targets_do_not_change_epoch_normalization(self):
+        rows = [
+            {
+                "participant": f"participant-{index}",
+                "interval": "Interval 1",
+                "day": 1,
+                "values": {
+                    feature: (
+                        float(index + 1)
+                        if _feature_type(feature) == "continuous"
+                        else 3.0 if _feature_type(feature) == "ordinal"
+                        else "same"
+                    )
+                    for feature in SELF_REPORT_FIELDS
+                },
+            }
+            for index in range(4)
+        ]
+        visible = np.ones((len(rows), len(SELF_REPORT_FIELDS)), dtype=bool)
+        visible[3, SELF_REPORT_FIELDS.index("lh")] = False
+        before = _fit_feature_statistics(
+            rows, range(len(rows)), visible_mask=visible
+        )
+        rows[3]["values"]["lh"] = 1_000_000.0
+        after = _fit_feature_statistics(
+            rows, range(len(rows)), visible_mask=visible
+        )
+        self.assertEqual(before, after)
 
     def test_graph_similarity_excludes_the_target_feature(self):
         stats = _fit_feature_statistics([
@@ -205,9 +318,14 @@ class McphasesImputationTests(unittest.TestCase):
             if row["participant"] == "participant-3" and row["day"] == 2
         )
         query["values"] = dict(query["values"])
-        model = HeterogeneousGraphImputer(
-            fit_rows, embedding_dim=8, seed=5
-        ).fit(epochs=3)
+        model = HeterogeneousGraphImputer(fit_rows, embedding_dim=8, seed=5)
+        initial_temporal_weights = model.temporal_weights.copy()
+        initial_peer_weights = model.peer_weights.copy()
+        model.fit(epochs=3)
+        self.assertFalse(np.array_equal(
+            initial_temporal_weights, model.temporal_weights
+        ))
+        self.assertFalse(np.array_equal(initial_peer_weights, model.peer_weights))
         hidden = {(0, "lh")}
         before = model.predict([query], hidden=hidden)[0]
         query["values"]["lh"] = 1_000_000.0

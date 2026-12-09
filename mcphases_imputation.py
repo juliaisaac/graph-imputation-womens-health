@@ -56,10 +56,12 @@ EXPECTED_COLUMNS = {
 BASELINES = (
     "training_median_mode",
     "within_participant_temporal",
-    "temporal_graph_ablation",
-    "feature_profile_graph",
+    "temporal_neighbor_baseline",
+    "participant_profile_neighbor",
     "heterogeneous_gnn",
-    "gnn_without_message_passing",
+    "gnn_without_participant_edges",
+    "gnn_without_temporal_edges",
+    "gnn_feature_only",
 )
 MASK_PATTERNS = ("random_cell", "random_day", "contiguous_day_block")
 NEIGHBOR_COUNT = 5
@@ -244,13 +246,15 @@ def _folds(participants, fold_count, seed):
     return [set(part) for part in np.array_split(ordered, fold_count)]
 
 
-def _fit_feature_statistics(rows, fit_indices):
+def _fit_feature_statistics(rows, fit_indices, visible_mask=None):
     stats = {}
     for feature in SELF_REPORT_FIELDS:
         kind = _feature_type(feature)
+        feature_index = SELF_REPORT_FIELDS.index(feature)
         values = [
             rows[index]["values"][feature]
             for index in fit_indices
+            if visible_mask is None or visible_mask[index, feature_index]
             if _present(rows[index]["values"][feature])
         ]
         if kind == "continuous":
@@ -348,7 +352,7 @@ def _profile_similarity(query, reference, target_feature, stats):
     distances = [
         distance
         for feature in SELF_REPORT_FIELDS
-        if feature != target_feature
+        if target_feature is None or feature != target_feature
         for distance in [_profile_distance(
             feature, query.get(feature), reference.get(feature), stats
         )]
@@ -357,6 +361,73 @@ def _profile_similarity(query, reference, target_feature, stats):
     if not distances:
         return 0.0
     return math.exp(-float(np.mean(distances)))
+
+
+def _visible_participant_profiles(rows, visible_mask):
+    profile_values = defaultdict(lambda: defaultdict(list))
+    for row_index, row in enumerate(rows):
+        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            if visible_mask[row_index, feature_index]:
+                profile_values[row["participant"]][feature].append(
+                    row["values"][feature]
+                )
+    return {
+        participant: {
+            feature: _profile_value(feature, values)
+            for feature, values in fields.items()
+        }
+        for participant, fields in profile_values.items()
+    }
+
+
+def _participant_neighbors(rows, visible_mask, stats, fit_participants=None):
+    """Build visible-profile peers; held-out participants can only query fit peers."""
+    profiles = _visible_participant_profiles(rows, visible_mask)
+    participants = list(profiles)
+    fit_participants = (
+        set(participants) if fit_participants is None else set(fit_participants)
+    )
+    neighbors = {participant: [] for participant in participants}
+    for participant in participants:
+        candidates = [
+            other for other in participants
+            if other != participant and other in fit_participants
+        ]
+        similarities = [
+            (
+                _profile_similarity(
+                    profiles[participant], profiles[other], None, stats
+                ),
+                other,
+            )
+            for other in candidates
+        ]
+        similarities = [(score, other) for score, other in similarities if score > 0]
+        if not similarities:
+            continue
+        cutoff_index = min(NEIGHBOR_COUNT, len(similarities)) - 1
+        cutoff = sorted((score for score, _ in similarities), reverse=True)[cutoff_index]
+        neighbors[participant] = [
+            (other, score)
+            for score, other in similarities
+            if score >= cutoff - 1e-12
+        ]
+    return neighbors
+
+
+def _temporal_neighbors(rows):
+    """Return only observed rows on immediately adjacent calendar days."""
+    groups = defaultdict(dict)
+    for row_index, row in enumerate(rows):
+        groups[(row["participant"], row["interval"])][row["day"]] = row_index
+    neighbors = [[] for _ in rows]
+    for days in groups.values():
+        for day, row_index in days.items():
+            if day - 1 in days:
+                neighbors[row_index].append(days[day - 1])
+            if day + 1 in days:
+                neighbors[row_index].append(days[day + 1])
+    return neighbors
 
 
 def _group_observed_values(rows, row_indices, hidden, feature):
@@ -460,11 +531,11 @@ def _reference_graph_prediction(
 
 
 class HeterogeneousGraphImputer:
-    """Masked bipartite GNN with daily-record and typed-feature node types."""
+    """Masked inductive GNN over feature, daily, temporal, and participant nodes."""
 
     def __init__(
         self, fit_rows, embedding_dim=24, seed=0, learning_rate=0.01,
-        message_passing=True,
+        use_participant_edges=True, use_temporal_edges=True,
     ):
         if embedding_dim < 1:
             raise ValueError("embedding_dim must be positive")
@@ -475,7 +546,8 @@ class HeterogeneousGraphImputer:
         self.fit_rows = fit_rows
         self.embedding_dim = embedding_dim
         self.learning_rate = learning_rate
-        self.message_passing = message_passing
+        self.use_participant_edges = use_participant_edges
+        self.use_temporal_edges = use_temporal_edges
         self.stats = _fit_feature_statistics(fit_rows, range(len(fit_rows)))
         self.category_levels = {
             feature: sorted({
@@ -497,6 +569,15 @@ class HeterogeneousGraphImputer:
         )
         self.value_embeddings = rng.normal(
             0, scale, size=(feature_count, embedding_dim)
+        )
+        self.temporal_weights = rng.normal(
+            0, scale * 0.1, size=(embedding_dim, embedding_dim)
+        )
+        self.peer_weights = rng.normal(
+            0, scale * 0.1, size=(embedding_dim, embedding_dim)
+        )
+        self.participant_to_day_weights = rng.normal(
+            0, scale * 0.1, size=(embedding_dim, embedding_dim)
         )
         self.category_embeddings = {
             feature: rng.normal(
@@ -520,7 +601,14 @@ class HeterogeneousGraphImputer:
             self.readout_biases[feature] = np.zeros(output_count)
         self.training_epochs = 0
 
-    def _encode_rows(self, rows):
+    def _observed_mask(self, rows):
+        return np.asarray([
+            [_present(row["values"][feature]) for feature in SELF_REPORT_FIELDS]
+            for row in rows
+        ], dtype=bool)
+
+    def _encode_rows(self, rows, stats=None):
+        stats = self.stats if stats is None else stats
         row_count = len(rows)
         feature_count = len(SELF_REPORT_FIELDS)
         numeric_inputs = np.zeros((row_count, feature_count), dtype=np.float64)
@@ -544,7 +632,7 @@ class HeterogeneousGraphImputer:
                     target_codes[row_index, feature_index] = category
                 elif kind == "continuous":
                     transformed = math.log1p(float(value))
-                    stat = self.stats[feature]
+                    stat = stats[feature]
                     target_values[row_index, feature_index] = (
                         (transformed - stat["mean"]) / stat["scale"]
                     )
@@ -554,7 +642,7 @@ class HeterogeneousGraphImputer:
                 else:
                     target_values[row_index, feature_index] = float(value)
                     numeric_inputs[row_index, feature_index] = (
-                        float(value) / self.stats[feature]["scale"]
+                        float(value) / stats[feature]["scale"]
                     )
                     target_codes[row_index, feature_index] = int(round(float(value)))
                 edge_mask[row_index, feature_index] = True
@@ -568,7 +656,10 @@ class HeterogeneousGraphImputer:
             target_mask,
         )
 
-    def _encode_graph(self, numeric_inputs, category_inputs, edge_mask):
+    def _encode_graph(
+        self, rows, numeric_inputs, category_inputs, edge_mask,
+        fit_participants=None,
+    ):
         row_count = numeric_inputs.shape[0]
         feature_count = len(SELF_REPORT_FIELDS)
         messages = np.zeros(
@@ -589,12 +680,182 @@ class HeterogeneousGraphImputer:
                     + values * self.value_embeddings[feature_index]
                 )
         counts = np.maximum(edge_mask.sum(axis=1), 1)
-        state = messages.sum(axis=1) / np.sqrt(counts[:, None])
-        if self.message_passing:
-            state = np.tanh(state)
-        else:
-            state.fill(0)
-        return state
+        day_state = np.tanh(messages.sum(axis=1) / np.sqrt(counts[:, None]))
+
+        participant_indices = {}
+        row_participant = np.empty(row_count, dtype=np.int64)
+        for row_index, row in enumerate(rows):
+            participant = row["participant"]
+            if participant not in participant_indices:
+                participant_indices[participant] = len(participant_indices)
+            row_participant[row_index] = participant_indices[participant]
+        participant_count = len(participant_indices)
+        participant_initial = np.zeros(
+            (participant_count, self.embedding_dim), dtype=np.float64
+        )
+        participant_row_counts = np.zeros(participant_count, dtype=np.float64)
+        np.add.at(participant_initial, row_participant, day_state)
+        np.add.at(participant_row_counts, row_participant, 1.0)
+        participant_initial /= participant_row_counts[:, None]
+
+        participants = [None] * participant_count
+        for participant, index in participant_indices.items():
+            participants[index] = participant
+        peer_neighbors = {participant: [] for participant in participants}
+        peer_aggregate = np.zeros_like(participant_initial)
+        participant_state = participant_initial
+        if self.use_participant_edges:
+            peer_neighbors = _participant_neighbors(
+                rows, edge_mask, self.stats, fit_participants
+            )
+            for participant, index in participant_indices.items():
+                links = peer_neighbors.get(participant, ())
+                if links:
+                    weights = np.asarray([weight for _, weight in links])
+                    peer_indices = [
+                        participant_indices[other] for other, _ in links
+                    ]
+                    peer_aggregate[index] = np.average(
+                        participant_initial[peer_indices], axis=0, weights=weights
+                    )
+            participant_state = np.tanh(
+                participant_initial + peer_aggregate @ self.peer_weights
+            )
+
+        temporal_neighbors = _temporal_neighbors(rows)
+        temporal_aggregate = np.zeros_like(day_state)
+        if self.use_temporal_edges:
+            for row_index, adjacent in enumerate(temporal_neighbors):
+                if adjacent:
+                    temporal_aggregate[row_index] = day_state[adjacent].mean(axis=0)
+
+        day_input = day_state.copy()
+        if self.use_temporal_edges:
+            day_input += temporal_aggregate @ self.temporal_weights
+        if self.use_participant_edges:
+            day_input += (
+                participant_state[row_participant]
+                @ self.participant_to_day_weights
+            )
+        final_day_state = np.tanh(day_input)
+        return final_day_state, {
+            "counts": counts,
+            "day_state": day_state,
+            "participant_indices": participant_indices,
+            "row_participant": row_participant,
+            "participant_state": participant_state,
+            "participant_initial": participant_initial,
+            "participant_row_counts": participant_row_counts,
+            "peer_neighbors": peer_neighbors,
+            "peer_aggregate": peer_aggregate,
+            "temporal_neighbors": temporal_neighbors,
+            "temporal_aggregate": temporal_aggregate,
+            "final_day_state": final_day_state,
+        }
+
+    def _backprop_encoder(
+        self, state_gradient, cache, visible_mask, numeric_inputs, category_inputs,
+    ):
+        state_gradient = state_gradient * (
+            1.0 - cache["final_day_state"] * cache["final_day_state"]
+        )
+        day_gradient = state_gradient.copy()
+        gradients = {
+            "feature_embeddings": np.zeros_like(self.feature_embeddings),
+            "value_embeddings": np.zeros_like(self.value_embeddings),
+            "temporal_weights": np.zeros_like(self.temporal_weights),
+            "peer_weights": np.zeros_like(self.peer_weights),
+            "participant_to_day_weights": np.zeros_like(
+                self.participant_to_day_weights
+            ),
+        }
+        category_gradients = {
+            feature: np.zeros_like(self.category_embeddings[feature])
+            for feature in NOMINAL_FEATURES
+        }
+
+        if self.use_participant_edges:
+            row_participant = cache["row_participant"]
+            participant_indices = cache["participant_indices"]
+            participant_state = cache["participant_state"]
+            participant_state_gradient = np.zeros_like(participant_state)
+            np.add.at(participant_state_gradient, row_participant, state_gradient)
+            gradients["participant_to_day_weights"] = (
+                participant_state[row_participant].T @ state_gradient
+            )
+            np.add.at(
+                participant_state_gradient,
+                row_participant,
+                state_gradient @ self.participant_to_day_weights.T,
+            )
+            participant_pre_gradient = participant_state_gradient * (
+                1.0 - participant_state * participant_state
+            )
+            peer_aggregate = cache["peer_aggregate"]
+            gradients["peer_weights"] = (
+                peer_aggregate.T @ participant_pre_gradient
+            )
+            participant_initial_gradient = participant_pre_gradient.copy()
+            peer_aggregate_gradient = (
+                participant_pre_gradient @ self.peer_weights.T
+            )
+            for participant, participant_index in participant_indices.items():
+                links = cache["peer_neighbors"].get(participant, ())
+                if not links:
+                    continue
+                weights = np.asarray([weight for _, weight in links])
+                weights = weights / weights.sum()
+                for (neighbor, _), weight in zip(links, weights):
+                    participant_initial_gradient[
+                        participant_indices[neighbor]
+                    ] += peer_aggregate_gradient[participant_index] * weight
+            participant_initial_gradient /= cache[
+                "participant_row_counts"
+            ][:, None]
+            np.add.at(
+                day_gradient,
+                row_participant,
+                participant_initial_gradient[row_participant],
+            )
+
+        if self.use_temporal_edges:
+            temporal_aggregate = cache["temporal_aggregate"]
+            gradients["temporal_weights"] = temporal_aggregate.T @ state_gradient
+            temporal_aggregate_gradient = (
+                state_gradient @ self.temporal_weights.T
+            )
+            for row_index, adjacent in enumerate(cache["temporal_neighbors"]):
+                if adjacent:
+                    day_gradient[adjacent] += (
+                        temporal_aggregate_gradient[row_index] / len(adjacent)
+                    )
+
+        day_state = cache["day_state"]
+        day_gradient *= 1.0 - day_state * day_state
+        normalized_gradient = day_gradient / np.sqrt(cache["counts"][:, None])
+        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            selected = visible_mask[:, feature_index]
+            if not selected.any():
+                continue
+            row_gradient = normalized_gradient[selected]
+            if _feature_type(feature) == "categorical":
+                np.add.at(
+                    category_gradients[feature],
+                    category_inputs[selected, feature_index],
+                    row_gradient,
+                )
+            else:
+                gradients["feature_embeddings"][feature_index] = (
+                    row_gradient.sum(axis=0)
+                )
+                gradients["value_embeddings"][feature_index] = (
+                    row_gradient * numeric_inputs[selected, feature_index, None]
+                ).sum(axis=0)
+        gradients.update({
+            f"category:{feature}": category_gradients[feature]
+            for feature in NOMINAL_FEATURES
+        })
+        return gradients
 
     @staticmethod
     def _softmax(logits):
@@ -608,15 +869,8 @@ class HeterogeneousGraphImputer:
         if not 0 < mask_rate < 1:
             raise ValueError("mask_rate must be strictly between zero and one")
         rng = np.random.default_rng(2027)
-        (
-            numeric_inputs,
-            category_inputs,
-            observed_mask,
-            target_values,
-            target_codes,
-            target_mask,
-        ) = self._encode_rows(self.fit_rows)
-        if not target_mask.any():
+        observed_mask = self._observed_mask(self.fit_rows)
+        if not observed_mask.any():
             raise ValueError("training split has no observed feature values")
         for epoch in range(max(1, epochs)):
             artificial_targets = observed_mask & (
@@ -636,7 +890,20 @@ class HeterogeneousGraphImputer:
                     artificial_targets[row_index, keep_index] = False
 
             visible_mask = observed_mask & ~artificial_targets
-            state = self._encode_graph(numeric_inputs, category_inputs, visible_mask)
+            self.stats = _fit_feature_statistics(
+                self.fit_rows, range(len(self.fit_rows)), visible_mask
+            )
+            (
+                numeric_inputs,
+                category_inputs,
+                _,
+                target_values,
+                target_codes,
+                _,
+            ) = self._encode_rows(self.fit_rows)
+            state, cache = self._encode_graph(
+                self.fit_rows, numeric_inputs, category_inputs, visible_mask
+            )
             row_count = len(self.fit_rows)
             state_gradient = np.zeros_like(state)
             weight_gradients = {
@@ -679,43 +946,25 @@ class HeterogeneousGraphImputer:
                     bias_gradients[feature] = delta.sum(axis=0)
                     state_gradient += delta @ self.readout_weights[feature].T
 
-            if self.message_passing:
-                state_gradient *= 1.0 - state * state
-            else:
-                state_gradient.fill(0)
-            counts = np.maximum(visible_mask.sum(axis=1), 1)
-            normalized_gradient = state_gradient / np.sqrt(counts[:, None])
-            feature_gradient = np.zeros_like(self.feature_embeddings)
-            value_gradient = np.zeros_like(self.value_embeddings)
-            category_gradients = {
-                feature: np.zeros_like(self.category_embeddings[feature])
-                for feature in NOMINAL_FEATURES
-            }
-            if self.message_passing:
-                for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
-                    selected = visible_mask[:, feature_index]
-                    if not selected.any():
-                        continue
-                    row_gradient = normalized_gradient[selected]
-                    if _feature_type(feature) == "categorical":
-                        np.add.at(
-                            category_gradients[feature],
-                            category_inputs[selected, feature_index],
-                            row_gradient,
-                        )
-                    else:
-                        feature_gradient[feature_index] = row_gradient.sum(axis=0)
-                        value_gradient[feature_index] = (
-                            row_gradient * numeric_inputs[selected, feature_index, None]
-                        ).sum(axis=0)
+            encoder_gradients = self._backprop_encoder(
+                state_gradient, cache, visible_mask, numeric_inputs, category_inputs
+            )
 
             parameters = [
-                ("feature_embeddings", self.feature_embeddings, feature_gradient),
-                ("value_embeddings", self.value_embeddings, value_gradient),
+                ("feature_embeddings", self.feature_embeddings,
+                 encoder_gradients["feature_embeddings"]),
+                ("value_embeddings", self.value_embeddings,
+                 encoder_gradients["value_embeddings"]),
+                ("temporal_weights", self.temporal_weights,
+                 encoder_gradients["temporal_weights"]),
+                ("peer_weights", self.peer_weights,
+                 encoder_gradients["peer_weights"]),
+                ("participant_to_day_weights", self.participant_to_day_weights,
+                 encoder_gradients["participant_to_day_weights"]),
             ]
             parameters.extend(
                 (f"category:{feature}", self.category_embeddings[feature],
-                 category_gradients[feature])
+                 encoder_gradients[f"category:{feature}"])
                 for feature in NOMINAL_FEATURES
             )
             parameters.extend(
@@ -746,6 +995,8 @@ class HeterogeneousGraphImputer:
         return self
 
     def predict(self, rows, hidden=()):
+        offset = len(self.fit_rows)
+        combined_rows = self.fit_rows + rows
         (
             numeric_inputs,
             category_inputs,
@@ -753,14 +1004,23 @@ class HeterogeneousGraphImputer:
             _,
             _,
             _,
-        ) = self._encode_rows(rows)
+        ) = self._encode_rows(combined_rows)
         visible_mask = observed_mask.copy()
         for row_index, feature in hidden:
             if feature in SELF_REPORT_FIELDS:
-                visible_mask[row_index, SELF_REPORT_FIELDS.index(feature)] = False
-        state = self._encode_graph(numeric_inputs, category_inputs, visible_mask)
+                visible_mask[
+                    offset + row_index, SELF_REPORT_FIELDS.index(feature)
+                ] = False
+        fit_participants = {row["participant"] for row in self.fit_rows}
+        state, _ = self._encode_graph(
+            combined_rows,
+            numeric_inputs,
+            category_inputs,
+            visible_mask,
+            fit_participants=fit_participants,
+        )
         predictions = []
-        for row_index in range(len(rows)):
+        for row_index in range(offset, len(combined_rows)):
             row_predictions = {}
             for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
                 logits = (
@@ -903,17 +1163,22 @@ def run_cross_validation(
         fit_groups = dict(fit_indices_by_group)
         train_stats = _fit_feature_statistics(rows, fit_indices)
         reference_profiles = _build_profiles(rows, fit_indices, set(), False)
-        gnn = HeterogeneousGraphImputer(
-            fit_rows,
-            embedding_dim=embedding_dim,
-            seed=seed + fold_number,
-        ).fit(epochs=gnn_epochs, mask_rate=mask_rate)
-        graph_ablation = HeterogeneousGraphImputer(
-            fit_rows,
-            embedding_dim=embedding_dim,
-            seed=seed + fold_number,
-            message_passing=False,
-        ).fit(epochs=gnn_epochs, mask_rate=mask_rate)
+        graph_models = {
+            "heterogeneous_gnn": (True, True),
+            "gnn_without_participant_edges": (False, True),
+            "gnn_without_temporal_edges": (True, False),
+            "gnn_feature_only": (False, False),
+        }
+        graph_models = {
+            name: HeterogeneousGraphImputer(
+                fit_rows,
+                embedding_dim=embedding_dim,
+                seed=seed + fold_number,
+                use_participant_edges=use_participants,
+                use_temporal_edges=use_temporal,
+            ).fit(epochs=gnn_epochs, mask_rate=mask_rate)
+            for name, (use_participants, use_temporal) in graph_models.items()
+        }
         test_rows = [rows[index] for index in test_indices]
         test_local_indices = {index: local for local, index in enumerate(test_indices)}
         test_index_set = set(test_indices)
@@ -938,8 +1203,10 @@ def run_cross_validation(
                 for index, feature in hidden
                 if index in test_local_indices
             }
-            gnn_predictions = gnn.predict(test_rows, local_hidden)
-            graph_ablation_predictions = graph_ablation.predict(test_rows, local_hidden)
+            graph_predictions = {
+                name: model.predict(test_rows, local_hidden)
+                for name, model in graph_models.items()
+            }
             query_profiles = _build_profiles(rows, test_indices, hidden, True)
             global_predictions = {
                 feature: _global_prediction(feature, fit_rows)
@@ -981,21 +1248,19 @@ def run_cross_validation(
                     predictions = {
                         "training_median_mode": global_prediction,
                         "within_participant_temporal": temporal_prediction,
-                        "temporal_graph_ablation": (
+                        "temporal_neighbor_baseline": (
                             temporal_graph_prediction
                             if temporal_graph_prediction is not None else global_prediction
                         ),
-                        "feature_profile_graph": (
+                        "participant_profile_neighbor": (
                             profile_graph_prediction
                             if profile_graph_prediction is not None else global_prediction
                         ),
-                        "heterogeneous_gnn": gnn_predictions[
-                            test_local_indices[row_index]
-                        ][feature],
-                        "gnn_without_message_passing": graph_ablation_predictions[
-                            test_local_indices[row_index]
-                        ][feature],
                     }
+                    for model_name, model_predictions in graph_predictions.items():
+                        predictions[model_name] = model_predictions[
+                            test_local_indices[row_index]
+                        ][feature]
                     for baseline, predicted in predictions.items():
                         results[pattern][baseline][feature].append(
                             (row["participant"], actual, predicted)
@@ -1014,6 +1279,15 @@ def run_cross_validation(
             "participant_level_split": True,
             "aggregation": "mean and sample standard deviation across participants",
             "prediction_labels": "none",
+            "graph_architecture": (
+                "shared inductive encoder with typed feature-to-day, consecutive-day, "
+                "daily-to-participant, and visible-profile participant-peer messages"
+            ),
+            "held_out_peer_policy": "held-out participants connect only to fit participants",
+            "training_mask_policy": (
+                "artificial targets excluded from feature edges, peer profiles, "
+                "and per-epoch normalization"
+            ),
         },
         "patterns": {},
     }
@@ -1051,14 +1325,73 @@ def to_markdown(summary):
         "- Metrics are first calculated per participant, then summarized as mean ± "
         "sample standard deviation across participants.",
         "- Compared methods: training median/mode, within-participant temporal "
-        "interpolation, temporal-only graph, feature-profile graph, heterogeneous "
-        "GNN, and GNN without message passing.",
+        "interpolation, temporal-only and feature-profile neighbor baselines, "
+        "a heterogeneous GNN, and ablations without participant edges, without "
+        "temporal edges, and without either graph relation.",
         "- Targets are observed cells masked synthetically; null and absent values "
         "are not treated as zeros or scored.",
+        "- Graph messages: visible typed feature values -> daily nodes; only "
+        "consecutive calendar days within participant/interval share temporal "
+        "edges; daily nodes pool to participant nodes; participant nodes aggregate "
+        "visible-profile peers; peer-updated participant states and temporal "
+        "messages return to daily nodes before the typed output heads. The shared "
+        "encoder learns no participant-ID embeddings.",
+        "- Held-out participants link only to fit participants at inference; "
+        "held-out peers never link to each other. Train-time artificial targets "
+        "are excluded from feature edges, peer profiles, and per-epoch scaling.",
+        "- GNN ablations remove participant edges, remove temporal edges, or remove "
+        "both graph relations.",
         "- `phase` is excluded as both predictor and target. No outcome or "
         "pregnancy prediction is performed.",
         "",
+        "## Aggregate findings",
+        "",
+        "This report evaluates the multi-relational model described above, "
+        "superseding the earlier feature-pooling-only prototype. For each feature, "
+        "the primary metric is MAE for continuous values, ordinal MAE for ordered "
+        "responses, and macro-F1 for nominal responses. Ties are counted for each "
+        "method.",
+        "",
     ]
+    for pattern, result in summary["patterns"].items():
+        wins = Counter()
+        unique_wins = Counter()
+        for feature in SELF_REPORT_FIELDS:
+            kind = _feature_type(feature)
+            metric = (
+                "mae" if kind == "continuous"
+                else "ordinal_mae" if kind == "ordinal"
+                else "macro_f1"
+            )
+            values = {
+                baseline: result["baselines"][baseline][feature]["metrics"][metric]["mean"]
+                for baseline in BASELINES
+            }
+            best = min(values.values()) if metric != "macro_f1" else max(values.values())
+            winners = [
+                baseline for baseline, value in values.items()
+                if math.isclose(value, best, rel_tol=1e-12, abs_tol=1e-12)
+            ]
+            for baseline in winners:
+                wins[baseline] += 1
+            if len(winners) == 1:
+                unique_wins[winners[0]] += 1
+        lines.append(
+            f"- {pattern.replace('_', ' ').title()}: "
+            f"within-participant temporal interpolation was best or tied-best on "
+            f"{wins['within_participant_temporal']}/{len(SELF_REPORT_FIELDS)} "
+            f"features; the full GNN was uniquely best on "
+            f"{unique_wins['heterogeneous_gnn']}/{len(SELF_REPORT_FIELDS)} "
+            f"and tied for best on "
+            f"{wins['heterogeneous_gnn'] - unique_wins['heterogeneous_gnn']}."
+        )
+    lines.extend([
+        "",
+        "These scores compare reconstruction of artificially masked observed "
+        "values only. They do not establish recovery of naturally missing values "
+        "or clinical utility.",
+        "",
+    ])
     for pattern, result in summary["patterns"].items():
         lines.extend([
             f"## {pattern.replace('_', ' ').title()}",

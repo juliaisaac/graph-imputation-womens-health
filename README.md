@@ -153,32 +153,41 @@ identifiers, or dataset rows. Do not redirect output into the repository unless
 it is the reviewed, aggregate-only project report. Keep the ZIP and any local
 inventory output outside Git.
 
-The typed bipartite graph has participant-day record nodes and feature nodes.
-Each visible value creates a typed edge: hormones are nonnegative continuous
-values transformed with `log1p` and training-fold-only scaling; ordered
-self-report levels use ordinal ranks; flow color is nominal categorical.
-`phase` is deliberately excluded from both inputs and targets, and is not
-forecast. A shared record-node embedding aggregates messages from its observed
-feature neighbors; per-feature heads reconstruct masked values using continuous
-MSE or categorical cross-entropy. The graph ablation trains identical heads
-with message passing disabled. Additional comparators are fit-partition
-median/mode, within-participant temporal interpolation, temporal-only
-cross-participant neighbors, and a cross-feature participant-profile graph.
+The current model is an inductive, multi-relational GNN, not the earlier
+prototype that pooled only feature messages inside each day. It has typed
+feature nodes and daily observation nodes; each visible value creates a
+feature-to-day message. Consecutive calendar-day nodes are connected within a
+participant × study interval, with no edge across a missing day. Daily nodes
+pool into a participant node, which aggregates messages from up to five
+participant peers selected by visible aggregate feature-profile similarity
+(ties at the cutoff are included). A shared encoder and typed output heads are
+used; participant IDs are graph keys only,
+not learned embeddings or predictive features. Hormones are nonnegative
+continuous values transformed with `log1p`; ordered self-report values use
+ordinal ranks; flow color is nominal categorical. `phase` is excluded as both
+input and target. Continuous heads use MSE, and ordinal/categorical heads use
+cross-entropy.
 
 Outer folds hold out whole participants, including all their study intervals.
-Normalization, category vocabularies, graph reference profiles, and learned
-weights are built using training participants only. In held-out participants,
-random-cell masking hides 20% of observed cells, random-day masking hides 20%
-of observed days, and block masking hides a contiguous span covering 20% of
-each participant/interval's observed day range. Hidden test values are excluded
-from profile edges, GNN input edges, and fit/normalization. Only artificially
-masked values that were originally observed are scored; true nulls and absent
-days are neither converted to zero nor treated as targets. Continuous metrics
-are MAE/RMSE, ordinal metrics are rank MAE/macro-F1/balanced accuracy, and
-nominal metrics are macro-F1/balanced accuracy. Metrics are first calculated
-within participant, then summarized by participant mean and sample standard
-deviation; folds do not receive equal weight if they contain different
-participant counts.
+During training, masked-observed self-supervision excludes artificial targets
+from feature edges, participant profiles, and per-epoch normalization. Each
+daily node receives a temporal-neighbor aggregate and its peer-updated
+participant representation before feature-specific prediction heads. At
+inference, each held-out participant can link only to fit participants, never
+to other held-out participants; similarities use visible query data and
+fit-participant profiles only, with no participant ID embeddings, labels, or
+`phase`. The same folds and masks compare the full graph with ablations
+removing participant edges, temporal edges, or both graph relations. In
+held-out participants, random-cell masking hides 20% of observed cells,
+random-day masking hides 20% of observed days, and block masking hides a
+contiguous span covering 20% of each participant/interval's observed day
+range. Only artificially masked values that were originally observed are
+scored; true nulls and absent days are neither converted to zero nor treated as
+targets. Continuous metrics are MAE/RMSE, ordinal metrics are rank
+MAE/macro-F1/balanced accuracy, and nominal metrics are macro-F1/balanced
+accuracy. Metrics are first calculated within participant, then summarized by
+participant mean and sample standard deviation; folds do not receive equal
+weight if they contain different participant counts.
 
 Documented ordered response labels are mapped using the questionnaire's
 severity ordering; rare numeric symptom responses are interpreted on the same
@@ -190,15 +199,19 @@ and no documented pregnancy outcome labels. The supplied `phase` field is not
 used as a target or predictor.
 
 The completed 5-fold run on the supplied archive contained 42 participants and
-5,659 daily rows. It hid 11,599–12,163 observed targets per masking scenario,
-depending on the pattern. In this run's primary metric (MAE, ordinal MAE, or
-macro-F1), within-participant temporal interpolation was best on all 17
-features for both random-cell and random-day masking. Block-mask results varied
-by feature; the heterogeneous GNN was not best on any feature in any masking
-scenario and was often similar to its no-message-passing ablation. These are
-reconstruction comparisons on artificial masks, not evidence that naturally
-missing values can be recovered. The full aggregate-only metrics and variability
-are in [`reports/mcphases-imputation-results.md`](reports/mcphases-imputation-results.md).
+5,659 daily rows. Its aggregate metrics compare temporal interpolation and
+other simple baselines to the multi-relational GNN and its graph ablations under
+random-cell, random-day, and contiguous-block masks. By the per-feature primary
+metric (MAE, ordinal MAE, or macro-F1), within-participant temporal interpolation
+led 16/17 features under random-cell masking, 17/17 under random-day masking,
+and 11/17 under contiguous-block masking. The full GNN did not lead any feature
+uniquely; it tied for best on three block-mask features and none of the random
+mask features. Individual edge ablations sometimes improved on the feature-only
+GNN, but there was no consistent overall gain over simple methods. These are
+artificial-mask reconstruction results, not evidence that naturally missing
+values can be recovered. See the aggregate-only report at
+[`reports/mcphases-imputation-results.md`](reports/mcphases-imputation-results.md)
+for per-feature results and variability.
 Regenerate that report locally with:
 
 ```sh
