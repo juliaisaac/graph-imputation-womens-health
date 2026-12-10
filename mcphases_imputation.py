@@ -47,6 +47,8 @@ SELF_REPORT_FIELDS = (
     *ORDINAL_FEATURES,
     "flow_color",
 )
+SELF_REPORT_INPUT_FIELDS = (*ORDINAL_FEATURES, "flow_color")
+HORMONE_TARGETS = ("lh", "estrogen")
 EXPECTED_COLUMNS = {
     "id",
     "study_interval",
@@ -246,11 +248,13 @@ def _folds(participants, fold_count, seed):
     return [set(part) for part in np.array_split(ordered, fold_count)]
 
 
-def _fit_feature_statistics(rows, fit_indices, visible_mask=None):
+def _fit_feature_statistics(
+    rows, fit_indices, visible_mask=None, features=SELF_REPORT_FIELDS
+):
     stats = {}
-    for feature in SELF_REPORT_FIELDS:
+    for feature in features:
         kind = _feature_type(feature)
-        feature_index = SELF_REPORT_FIELDS.index(feature)
+        feature_index = features.index(feature)
         values = [
             rows[index]["values"][feature]
             for index in fit_indices
@@ -348,10 +352,12 @@ def _profile_distance(feature, left, right, stats):
     return min(1.0, abs(left_log - right_log) / (3.0 * stats[feature]["scale"]))
 
 
-def _profile_similarity(query, reference, target_feature, stats):
+def _profile_similarity(
+    query, reference, target_feature, stats, features=SELF_REPORT_FIELDS
+):
     distances = [
         distance
-        for feature in SELF_REPORT_FIELDS
+        for feature in features
         if target_feature is None or feature != target_feature
         for distance in [_profile_distance(
             feature, query.get(feature), reference.get(feature), stats
@@ -363,10 +369,10 @@ def _profile_similarity(query, reference, target_feature, stats):
     return math.exp(-float(np.mean(distances)))
 
 
-def _visible_participant_profiles(rows, visible_mask):
+def _visible_participant_profiles(rows, visible_mask, features=SELF_REPORT_FIELDS):
     profile_values = defaultdict(lambda: defaultdict(list))
     for row_index, row in enumerate(rows):
-        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+        for feature_index, feature in enumerate(features):
             if visible_mask[row_index, feature_index]:
                 profile_values[row["participant"]][feature].append(
                     row["values"][feature]
@@ -380,9 +386,11 @@ def _visible_participant_profiles(rows, visible_mask):
     }
 
 
-def _participant_neighbors(rows, visible_mask, stats, fit_participants=None):
+def _participant_neighbors(
+    rows, visible_mask, stats, fit_participants=None, features=SELF_REPORT_FIELDS
+):
     """Build visible-profile peers; held-out participants can only query fit peers."""
-    profiles = _visible_participant_profiles(rows, visible_mask)
+    profiles = _visible_participant_profiles(rows, visible_mask, features)
     participants = list(profiles)
     fit_participants = (
         set(participants) if fit_participants is None else set(fit_participants)
@@ -396,7 +404,7 @@ def _participant_neighbors(rows, visible_mask, stats, fit_participants=None):
         similarities = [
             (
                 _profile_similarity(
-                    profiles[participant], profiles[other], None, stats
+                    profiles[participant], profiles[other], None, stats, features
                 ),
                 other,
             )
@@ -536,6 +544,7 @@ class HeterogeneousGraphImputer:
     def __init__(
         self, fit_rows, embedding_dim=24, seed=0, learning_rate=0.01,
         use_participant_edges=True, use_temporal_edges=True,
+        features=SELF_REPORT_FIELDS,
     ):
         if embedding_dim < 1:
             raise ValueError("embedding_dim must be positive")
@@ -548,21 +557,28 @@ class HeterogeneousGraphImputer:
         self.learning_rate = learning_rate
         self.use_participant_edges = use_participant_edges
         self.use_temporal_edges = use_temporal_edges
-        self.stats = _fit_feature_statistics(fit_rows, range(len(fit_rows)))
+        self.features = tuple(features)
+        if not self.features or any(
+            feature not in SELF_REPORT_FIELDS for feature in self.features
+        ):
+            raise ValueError("features must be a nonempty supported self-report subset")
+        self.stats = _fit_feature_statistics(
+            fit_rows, range(len(fit_rows)), features=self.features
+        )
         self.category_levels = {
             feature: sorted({
                 row["values"][feature]
                 for row in fit_rows
                 if _present(row["values"][feature])
             })
-            for feature in NOMINAL_FEATURES
+            for feature in self.features if feature in NOMINAL_FEATURES
         }
         self.category_index = {
             feature: {value: index for index, value in enumerate(levels)}
             for feature, levels in self.category_levels.items()
         }
         rng = np.random.default_rng(seed)
-        feature_count = len(SELF_REPORT_FIELDS)
+        feature_count = len(self.features)
         scale = 1.0 / math.sqrt(embedding_dim)
         self.feature_embeddings = rng.normal(
             0, scale, size=(feature_count, embedding_dim)
@@ -583,11 +599,11 @@ class HeterogeneousGraphImputer:
             feature: rng.normal(
                 0, scale, size=(max(1, len(self.category_levels[feature])), embedding_dim)
             )
-            for feature in NOMINAL_FEATURES
+            for feature in self.features if feature in NOMINAL_FEATURES
         }
         self.readout_weights = {}
         self.readout_biases = {}
-        for feature in SELF_REPORT_FIELDS:
+        for feature in self.features:
             kind = _feature_type(feature)
             if kind == "continuous":
                 output_count = 1
@@ -603,14 +619,14 @@ class HeterogeneousGraphImputer:
 
     def _observed_mask(self, rows):
         return np.asarray([
-            [_present(row["values"][feature]) for feature in SELF_REPORT_FIELDS]
+            [_present(row["values"][feature]) for feature in self.features]
             for row in rows
         ], dtype=bool)
 
     def _encode_rows(self, rows, stats=None):
         stats = self.stats if stats is None else stats
         row_count = len(rows)
-        feature_count = len(SELF_REPORT_FIELDS)
+        feature_count = len(self.features)
         numeric_inputs = np.zeros((row_count, feature_count), dtype=np.float64)
         category_inputs = np.full((row_count, feature_count), -1, dtype=np.int64)
         edge_mask = np.zeros((row_count, feature_count), dtype=bool)
@@ -619,7 +635,7 @@ class HeterogeneousGraphImputer:
         target_mask = np.zeros((row_count, feature_count), dtype=bool)
 
         for row_index, row in enumerate(rows):
-            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            for feature_index, feature in enumerate(self.features):
                 value = row["values"][feature]
                 if not _present(value):
                     continue
@@ -661,11 +677,11 @@ class HeterogeneousGraphImputer:
         fit_participants=None,
     ):
         row_count = numeric_inputs.shape[0]
-        feature_count = len(SELF_REPORT_FIELDS)
+        feature_count = len(self.features)
         messages = np.zeros(
             (row_count, feature_count, self.embedding_dim), dtype=np.float64
         )
-        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+        for feature_index, feature in enumerate(self.features):
             observed = edge_mask[:, feature_index]
             if not observed.any():
                 continue
@@ -706,7 +722,7 @@ class HeterogeneousGraphImputer:
         participant_state = participant_initial
         if self.use_participant_edges:
             peer_neighbors = _participant_neighbors(
-                rows, edge_mask, self.stats, fit_participants
+                rows, edge_mask, self.stats, fit_participants, self.features
             )
             for participant, index in participant_indices.items():
                 links = peer_neighbors.get(participant, ())
@@ -771,7 +787,7 @@ class HeterogeneousGraphImputer:
         }
         category_gradients = {
             feature: np.zeros_like(self.category_embeddings[feature])
-            for feature in NOMINAL_FEATURES
+            for feature in self.features if feature in NOMINAL_FEATURES
         }
 
         if self.use_participant_edges:
@@ -833,7 +849,7 @@ class HeterogeneousGraphImputer:
         day_state = cache["day_state"]
         day_gradient *= 1.0 - day_state * day_state
         normalized_gradient = day_gradient / np.sqrt(cache["counts"][:, None])
-        for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+        for feature_index, feature in enumerate(self.features):
             selected = visible_mask[:, feature_index]
             if not selected.any():
                 continue
@@ -853,7 +869,7 @@ class HeterogeneousGraphImputer:
                 ).sum(axis=0)
         gradients.update({
             f"category:{feature}": category_gradients[feature]
-            for feature in NOMINAL_FEATURES
+            for feature in self.features if feature in NOMINAL_FEATURES
         })
         return gradients
 
@@ -891,7 +907,8 @@ class HeterogeneousGraphImputer:
 
             visible_mask = observed_mask & ~artificial_targets
             self.stats = _fit_feature_statistics(
-                self.fit_rows, range(len(self.fit_rows)), visible_mask
+                self.fit_rows, range(len(self.fit_rows)), visible_mask,
+                features=self.features,
             )
             (
                 numeric_inputs,
@@ -908,20 +925,20 @@ class HeterogeneousGraphImputer:
             state_gradient = np.zeros_like(state)
             weight_gradients = {
                 feature: np.zeros_like(self.readout_weights[feature])
-                for feature in SELF_REPORT_FIELDS
+                for feature in self.features
             }
             bias_gradients = {
                 feature: np.zeros_like(self.readout_biases[feature])
-                for feature in SELF_REPORT_FIELDS
+                for feature in self.features
             }
             active_features = [
-                feature for index, feature in enumerate(SELF_REPORT_FIELDS)
+                feature for index, feature in enumerate(self.features)
                 if artificial_targets[:, index].any()
             ]
             if not active_features:
                 continue
 
-            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            for feature_index, feature in enumerate(self.features):
                 selected = artificial_targets[:, feature_index]
                 if not selected.any():
                     continue
@@ -965,17 +982,17 @@ class HeterogeneousGraphImputer:
             parameters.extend(
                 (f"category:{feature}", self.category_embeddings[feature],
                  encoder_gradients[f"category:{feature}"])
-                for feature in NOMINAL_FEATURES
+                for feature in self.features if feature in NOMINAL_FEATURES
             )
             parameters.extend(
                 (f"readout:{feature}", self.readout_weights[feature],
                  weight_gradients[feature])
-                for feature in SELF_REPORT_FIELDS
+                for feature in self.features
             )
             parameters.extend(
                 (f"bias:{feature}", self.readout_biases[feature],
                  bias_gradients[feature])
-                for feature in SELF_REPORT_FIELDS
+                for feature in self.features
             )
             if epoch == 0:
                 moments = {
@@ -1007,9 +1024,9 @@ class HeterogeneousGraphImputer:
         ) = self._encode_rows(combined_rows)
         visible_mask = observed_mask.copy()
         for row_index, feature in hidden:
-            if feature in SELF_REPORT_FIELDS:
+            if feature in self.features:
                 visible_mask[
-                    offset + row_index, SELF_REPORT_FIELDS.index(feature)
+                    offset + row_index, self.features.index(feature)
                 ] = False
         fit_participants = {row["participant"] for row in self.fit_rows}
         state, _ = self._encode_graph(
@@ -1019,10 +1036,33 @@ class HeterogeneousGraphImputer:
             visible_mask,
             fit_participants=fit_participants,
         )
+        return self._decode_predictions(state[offset:])
+
+    def predict_training(self):
+        """Impute fit rows from a fit-only graph without duplicating them."""
+        (
+            numeric_inputs,
+            category_inputs,
+            observed_mask,
+            _,
+            _,
+            _,
+        ) = self._encode_rows(self.fit_rows)
+        fit_participants = {row["participant"] for row in self.fit_rows}
+        state, _ = self._encode_graph(
+            self.fit_rows,
+            numeric_inputs,
+            category_inputs,
+            observed_mask,
+            fit_participants=fit_participants,
+        )
+        return self._decode_predictions(state)
+
+    def _decode_predictions(self, state):
         predictions = []
-        for row_index in range(offset, len(combined_rows)):
+        for row_index in range(len(state)):
             row_predictions = {}
-            for feature_index, feature in enumerate(SELF_REPORT_FIELDS):
+            for feature_index, feature in enumerate(self.features):
                 logits = (
                     state[row_index:row_index + 1] @ self.readout_weights[feature]
                     + self.readout_biases[feature]
@@ -1118,6 +1158,240 @@ def _aggregate_participant_metrics(records, feature):
             for values in [[item[metric] for item in participant_metrics if metric in item]]
             if values
         },
+    }
+
+
+def _self_report_only_rows(rows):
+    """Create predictor-side records that cannot carry hormone labels."""
+    return [
+        {
+            "participant": row["participant"],
+            "interval": row["interval"],
+            "day": row["day"],
+            "values": {
+                feature: row["values"][feature]
+                for feature in SELF_REPORT_INPUT_FIELDS
+            },
+        }
+        for row in rows
+    ]
+
+
+def _fit_self_report_fills(rows):
+    fills = {}
+    categories = {}
+    for feature in SELF_REPORT_INPUT_FIELDS:
+        values = [
+            row["values"][feature]
+            for row in rows
+            if _present(row["values"][feature])
+        ]
+        if feature in NOMINAL_FEATURES:
+            fills[feature] = _mode(values)
+            categories[feature] = tuple(sorted(set(values)))
+        else:
+            max_rank = 7 if feature == "flow_volume" else 5
+            fills[feature] = (
+                int(np.clip(np.rint(np.median(values)), 0, max_rank))
+                if values else 0
+            )
+    return fills, categories
+
+
+def _make_self_report_design(rows, filled_values, categories):
+    """Encode ordinal values, train-vocabulary one-hot categories, and null flags."""
+    matrix = []
+    for row, filled in zip(rows, filled_values):
+        encoded = []
+        for feature in SELF_REPORT_INPUT_FIELDS:
+            value = filled[feature]
+            if feature in NOMINAL_FEATURES:
+                encoded.extend(float(value == level) for level in categories[feature])
+            else:
+                encoded.append(float(value))
+        encoded.extend(
+            float(not _present(row["values"][feature]))
+            for feature in SELF_REPORT_INPUT_FIELDS
+        )
+        matrix.append(encoded)
+    return np.asarray(matrix, dtype=np.float64)
+
+
+def _fill_self_reports(rows, fills, predictions=None):
+    filled = []
+    for row_index, row in enumerate(rows):
+        values = {}
+        for feature in SELF_REPORT_INPUT_FIELDS:
+            value = row["values"][feature]
+            if not _present(value) and predictions is not None:
+                value = predictions[row_index].get(feature)
+            if not _present(value):
+                value = fills[feature]
+            values[feature] = value
+        filled.append(values)
+    return filled
+
+
+def _ridge_predict(train_x, train_y, test_x, alpha=10.0):
+    """Fit fixed-alpha ridge on log target with training-only X standardization."""
+    means = train_x.mean(axis=0)
+    scales = train_x.std(axis=0)
+    scales[scales < 1e-8] = 1.0
+    train_scaled = (train_x - means) / scales
+    test_scaled = (test_x - means) / scales
+    target = np.log1p(np.asarray(train_y, dtype=np.float64))
+    target_mean = float(target.mean())
+    centered_target = target - target_mean
+    coefficients = np.linalg.solve(
+        train_scaled.T @ train_scaled
+        + alpha * np.eye(train_scaled.shape[1]),
+        train_scaled.T @ centered_target,
+    )
+    log_predictions = test_scaled @ coefficients + target_mean
+    return np.maximum(0.0, np.expm1(log_predictions))
+
+
+def run_hormone_prediction_cv(
+    archive_path, folds=5, seed=41, gnn_epochs=35, embedding_dim=24,
+    ridge_alpha=10.0,
+):
+    """Compare ridge hormone prediction from raw vs GNN-imputed self-reports."""
+    if not 0 < folds:
+        raise ValueError("folds must be positive")
+    if gnn_epochs < 1 or embedding_dim < 1 or ridge_alpha <= 0:
+        raise ValueError("GNN settings and ridge alpha must be positive")
+    dataset = load_daily_data(archive_path)
+    source_rows = dataset["rows"]
+    input_rows = _self_report_only_rows(source_rows)
+    participants = sorted({row["participant"] for row in source_rows})
+    test_folds = _folds(participants, folds, seed)
+    records = {
+        target: {"train_median_mode": [], "gnn_imputed": []}
+        for target in HORMONE_TARGETS
+    }
+    for fold_number, test_participants in enumerate(test_folds):
+        fit_indices = [
+            index for index, row in enumerate(source_rows)
+            if row["participant"] not in test_participants
+        ]
+        test_indices = [
+            index for index, row in enumerate(source_rows)
+            if row["participant"] in test_participants
+        ]
+        fit_rows = [input_rows[index] for index in fit_indices]
+        test_rows = [input_rows[index] for index in test_indices]
+        train_fills, categories = _fit_self_report_fills(fit_rows)
+
+        gnn = HeterogeneousGraphImputer(
+            fit_rows,
+            embedding_dim=embedding_dim,
+            seed=seed + fold_number,
+            features=SELF_REPORT_INPUT_FIELDS,
+        ).fit(epochs=gnn_epochs)
+        train_gnn_predictions = gnn.predict_training()
+        test_gnn_predictions = gnn.predict(test_rows)
+
+        train_filled = _fill_self_reports(fit_rows, train_fills)
+        test_filled = _fill_self_reports(test_rows, train_fills)
+        train_gnn_filled = _fill_self_reports(
+            fit_rows, train_fills, train_gnn_predictions
+        )
+        test_gnn_filled = _fill_self_reports(
+            test_rows, train_fills, test_gnn_predictions
+        )
+        train_designs = {
+            "train_median_mode": _make_self_report_design(
+                fit_rows, train_filled, categories
+            ),
+            "gnn_imputed": _make_self_report_design(
+                fit_rows, train_gnn_filled, categories
+            ),
+        }
+        test_designs = {
+            "train_median_mode": _make_self_report_design(
+                test_rows, test_filled, categories
+            ),
+            "gnn_imputed": _make_self_report_design(
+                test_rows, test_gnn_filled, categories
+            ),
+        }
+        for target in HORMONE_TARGETS:
+            train_target = np.asarray([
+                source_rows[index]["values"][target]
+                for index in fit_indices
+            ], dtype=object)
+            train_observed = np.asarray([
+                _present(value) for value in train_target
+            ], dtype=bool)
+            if not train_observed.any():
+                continue
+            test_observed_local = [
+                local for local, source_index in enumerate(test_indices)
+                if _present(source_rows[source_index]["values"][target])
+            ]
+            if not test_observed_local:
+                continue
+            train_y = np.asarray(train_target[train_observed], dtype=np.float64)
+            actual = [
+                float(source_rows[test_indices[local]]["values"][target])
+                for local in test_observed_local
+            ]
+            participants_for_targets = [
+                source_rows[test_indices[local]]["participant"]
+                for local in test_observed_local
+            ]
+            for condition in ("train_median_mode", "gnn_imputed"):
+                prediction = _ridge_predict(
+                    train_designs[condition][train_observed],
+                    train_y,
+                    test_designs[condition][test_observed_local],
+                    alpha=ridge_alpha,
+                )
+                records[target][condition].extend(
+                    (participant, observed, float(estimated))
+                    for participant, observed, estimated in zip(
+                        participants_for_targets, actual, prediction
+                    )
+                )
+
+    target_results = {}
+    for target in HORMONE_TARGETS:
+        target_results[target] = {
+            condition: _aggregate_participant_metrics(values, target)
+            for condition, values in records[target].items()
+        }
+        condition_rows = {
+            target_results[target][condition]["targets"]
+            for condition in records[target]
+        }
+        if len(condition_rows) != 1:
+            raise RuntimeError("prediction conditions do not share held-out target rows")
+    return {
+        "evaluation": {
+            "participant_count": dataset["participant_count"],
+            "daily_row_count": dataset["row_count"],
+            "folds": folds,
+            "seed": seed,
+            "gnn_epochs": gnn_epochs,
+            "embedding_dim": embedding_dim,
+            "ridge_alpha": ridge_alpha,
+            "target_transform": "log1p fit; inverse-transformed predictions scored on original scale",
+            "target_measurement_note": (
+                "device-measured LH and estrogen, not independently lab-validated"
+            ),
+            "input_features": list(SELF_REPORT_INPUT_FIELDS),
+            "excluded_predictor_columns": ["lh", "estrogen", "pdg", "phase"],
+            "participant_identifier_policy": (
+                "used only for grouped folds, graph grouping, and participant-equal "
+                "metric aggregation; never encoded as a model feature or embedding"
+            ),
+            "same_observed_held_out_targets_for_all_conditions": True,
+            "pdg_excluded_reason": (
+                "about 67% null in daily rows; primary targets were preselected LH and estrogen"
+            ),
+            "conditions": list(records[HORMONE_TARGETS[0]]),
+        },
+        "targets": target_results,
     }
 
 
@@ -1423,6 +1697,65 @@ def to_markdown(summary):
     return "\n".join(lines)
 
 
+def hormone_prediction_to_markdown(summary):
+    metadata = summary["evaluation"]
+    lines = [
+        "# Predicting device-measured hormones from self-reported inputs",
+        "",
+        "Aggregate-only participant-held-out evaluation. All conditions use the "
+        "same observed held-out hormone rows; no identifiers or row-level "
+        "predictions are emitted.",
+        "",
+        f"- Participants: {metadata['participant_count']}",
+        f"- Daily rows: {metadata['daily_row_count']}",
+        f"- Participant-level folds: {metadata['folds']}",
+        f"- GNN: {metadata['gnn_epochs']} epochs, "
+        f"{metadata['embedding_dim']}-dimensional shared inductive encoder",
+        f"- Supervised ridge alpha: {metadata['ridge_alpha']}",
+        f"- Target fit: {metadata['target_transform']}",
+        "- Predictors: self-reported flow volume/color, appetite, exercise level, "
+        "symptoms, and original missingness indicators only.",
+        "- LH, estrogen, PdG, and `phase` are stripped before imputer fitting and "
+        "predictor design. Participant identifiers only define CV/graph grouping "
+        "and participant-level metrics; no identifier values or embeddings are "
+        "features.",
+        "- Hormone targets are device-measured LH and estrogen, not independently "
+        "lab-validated ground truth.",
+        "- PdG is excluded because it is null in about 67% of daily rows.",
+        "- Metrics are computed per participant, then summarized as mean ± sample "
+        "standard deviation across participants; units are the original hormone "
+        "scale.",
+        "",
+        "## Results",
+        "",
+        "| Target | Condition | Observed held-out targets | Participants | MAE | RMSE |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for target, conditions in summary["targets"].items():
+        target_counts = {result["targets"] for result in conditions.values()}
+        participant_counts = {result["participants"] for result in conditions.values()}
+        if len(target_counts) != 1 or len(participant_counts) != 1:
+            raise ValueError("prediction conditions do not share held-out targets")
+        for condition in ("train_median_mode", "gnn_imputed"):
+            result = conditions[condition]
+            metrics = result["metrics"]
+            lines.append(
+                f"| `{target}` | {condition} | {result['targets']} | "
+                f"{result['participants']} | "
+                f"{metrics['mae']['mean']:.4g} ± {metrics['mae']['std']:.4g} | "
+                f"{metrics['rmse']['mean']:.4g} ± {metrics['rmse']['std']:.4g} |"
+            )
+    lines.extend([
+        "",
+        "These results measure held-out association/prediction of device-recorded "
+        "hormone values from self-reports; they do not establish clinical "
+        "prediction, causal relationships, lab validity, or recovery of naturally "
+        "missing inputs.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run local participant-held-out mcPHASES imputation evaluation."
@@ -1433,20 +1766,38 @@ def main():
     parser.add_argument("--mask-rate", type=float, default=0.2)
     parser.add_argument("--gnn-epochs", type=int, default=35)
     parser.add_argument("--embedding-dim", type=int, default=24)
+    parser.add_argument(
+        "--hormone-prediction",
+        action="store_true",
+        help="evaluate LH/estrogen prediction from self-report-only inputs",
+    )
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args()
-    summary = run_cross_validation(
-        args.archive,
-        folds=args.folds,
-        seed=args.seed,
-        mask_rate=args.mask_rate,
-        gnn_epochs=args.gnn_epochs,
-        embedding_dim=args.embedding_dim,
-    )
+    if args.hormone_prediction:
+        summary = run_hormone_prediction_cv(
+            args.archive,
+            folds=args.folds,
+            seed=args.seed,
+            gnn_epochs=args.gnn_epochs,
+            embedding_dim=args.embedding_dim,
+        )
+    else:
+        summary = run_cross_validation(
+            args.archive,
+            folds=args.folds,
+            seed=args.seed,
+            mask_rate=args.mask_rate,
+            gnn_epochs=args.gnn_epochs,
+            embedding_dim=args.embedding_dim,
+        )
     if args.format == "json":
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
-        print(to_markdown(summary))
+        formatter = (
+            hormone_prediction_to_markdown
+            if args.hormone_prediction else to_markdown
+        )
+        print(formatter(summary))
 
 
 if __name__ == "__main__":

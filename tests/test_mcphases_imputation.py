@@ -12,18 +12,25 @@ from mcphases_imputation import (
     CONTINUOUS_FEATURES,
     HeterogeneousGraphImputer,
     MASK_PATTERNS,
+    SELF_REPORT_INPUT_FIELDS,
     SELF_REPORT_FIELDS,
     _build_profiles,
     _aggregate_participant_metrics,
+    _fill_self_reports,
+    _fit_self_report_fills,
     _feature_type,
     _fit_feature_statistics,
     _folds,
+    _make_self_report_design,
     _participant_neighbors,
     _profile_similarity,
+    _ridge_predict,
+    _self_report_only_rows,
     _temporal_neighbors,
     load_daily_data,
     make_mask,
     run_cross_validation,
+    run_hormone_prediction_cv,
 )
 
 
@@ -355,6 +362,118 @@ class McphasesImputationTests(unittest.TestCase):
             [query], hidden={(0, "flow_color")}
         )[0]["flow_color"]
         self.assertIn(prediction, model.category_levels["flow_color"])
+
+    def test_self_report_only_gnn_predictions_ignore_all_hormone_label_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "fixture.zip"
+            _fixture_archive(archive_path, participant_count=4, days=4)
+            source_rows = load_daily_data(archive_path)["rows"]
+        input_rows = _self_report_only_rows(source_rows)
+        self.assertEqual(
+            set(input_rows[0]["values"]), set(SELF_REPORT_INPUT_FIELDS)
+        )
+        self.assertNotIn("lh", input_rows[0]["values"])
+        self.assertNotIn("estrogen", input_rows[0]["values"])
+        self.assertNotIn("pdg", input_rows[0]["values"])
+        fit_rows = [row for row in input_rows if row["participant"] != "participant-3"]
+        query_index = next(
+            index for index, row in enumerate(input_rows)
+            if row["participant"] == "participant-3" and row["day"] == 2
+        )
+        query = input_rows[query_index]
+        model = HeterogeneousGraphImputer(
+            fit_rows,
+            embedding_dim=8,
+            seed=13,
+            features=SELF_REPORT_INPUT_FIELDS,
+        ).fit(epochs=2)
+        before = model.predict([query])[0]
+        for row in source_rows:
+            if row["participant"] == "participant-3":
+                row["values"]["lh"] = 1_000_000.0
+                row["values"]["estrogen"] = 2_000_000.0
+                row["values"]["pdg"] = 3_000_000.0
+        after = model.predict([_self_report_only_rows(source_rows)[query_index]])[0]
+        self.assertEqual(before, after)
+
+    def test_hormone_prediction_conditions_use_matched_held_out_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "fixture.zip"
+            _fixture_archive(
+                archive_path, participant_count=8, days=6,
+                intervals=("Interval 1", "Interval 2"),
+            )
+            result = run_hormone_prediction_cv(
+                archive_path, folds=4, seed=7, gnn_epochs=2, embedding_dim=8
+            )
+
+        self.assertEqual(
+            result["evaluation"]["excluded_predictor_columns"],
+            ["lh", "estrogen", "pdg", "phase"],
+        )
+        self.assertIn(
+            "never encoded as a model feature",
+            result["evaluation"]["participant_identifier_policy"],
+        )
+        self.assertTrue(
+            result["evaluation"]["same_observed_held_out_targets_for_all_conditions"]
+        )
+        for target in ("lh", "estrogen"):
+            conditions = result["targets"][target]
+            self.assertEqual(set(conditions), {"train_median_mode", "gnn_imputed"})
+            self.assertEqual(
+                conditions["train_median_mode"]["targets"],
+                conditions["gnn_imputed"]["targets"],
+            )
+            self.assertEqual(
+                conditions["train_median_mode"]["participants"],
+                conditions["gnn_imputed"]["participants"],
+            )
+            self.assertEqual(
+                conditions["train_median_mode"]["targets"], 8 * 6 * 2
+            )
+            self.assertEqual(
+                set(conditions["gnn_imputed"]["metrics"]), {"mae", "rmse"}
+            )
+
+    def test_held_out_hormone_labels_cannot_change_supervised_predictions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "fixture.zip"
+            _fixture_archive(archive_path, participant_count=4, days=4)
+            source_rows = load_daily_data(archive_path)["rows"]
+        input_rows = _self_report_only_rows(source_rows)
+        fit_indices = [
+            index for index, row in enumerate(source_rows)
+            if row["participant"] != "participant-3"
+        ]
+        test_indices = [
+            index for index, row in enumerate(source_rows)
+            if row["participant"] == "participant-3"
+        ]
+        fit_rows = [input_rows[index] for index in fit_indices]
+        test_rows = [input_rows[index] for index in test_indices]
+        fills, categories = _fit_self_report_fills(fit_rows)
+        train_design = _make_self_report_design(
+            fit_rows, _fill_self_reports(fit_rows, fills), categories
+        )
+        test_design = _make_self_report_design(
+            test_rows, _fill_self_reports(test_rows, fills), categories
+        )
+        train_y = np.asarray([
+            source_rows[index]["values"]["lh"] for index in fit_indices
+        ], dtype=float)
+        before = _ridge_predict(train_design, train_y, test_design)
+
+        for index in test_indices:
+            source_rows[index]["values"]["lh"] = 1_000_000.0
+            source_rows[index]["values"]["estrogen"] = 2_000_000.0
+        updated_inputs = _self_report_only_rows(source_rows)
+        updated_test_rows = [updated_inputs[index] for index in test_indices]
+        updated_test_design = _make_self_report_design(
+            updated_test_rows, _fill_self_reports(updated_test_rows, fills), categories
+        )
+        after = _ridge_predict(train_design, train_y, updated_test_design)
+        np.testing.assert_array_equal(before, after)
 
     def test_metrics_weight_participants_equally(self):
         records = [

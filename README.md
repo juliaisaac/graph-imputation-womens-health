@@ -220,6 +220,54 @@ python3 mcphases_imputation.py "$MCPHASES_ZIP" \
   --embedding-dim 24 > reports/mcphases-imputation-results.md
 ```
 
+### Downstream hormone prediction from self-reports
+
+This separate experiment asks whether GNN-imputed self-reported fields improve
+prediction of device-measured LH and estrogen. It is not hormone imputation:
+the targets are retained only as supervised labels, and these wearable-derived
+measurements are not independently lab-validated. PdG is omitted from this
+comparison because it is null in about 67% of daily rows, leaving substantially
+less support.
+
+Run locally with the same archive and outer split seed:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
+  --folds 5 --seed 41 --gnn-epochs 35 --embedding-dim 24
+```
+Regenerate the checked-in aggregate-only report with:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
+  --folds 5 --seed 41 --gnn-epochs 35 --embedding-dim 24 \
+  > reports/mcphases-hormone-prediction-results.md
+```
+
+Predictors are exactly the 14 self-report fields (flow volume/color, appetite,
+exercise level, and the 10 symptom fields) plus original missingness
+indicators. LH, estrogen, PdG, and `phase` are stripped from the predictor-side
+records before fitting the GNN; participant identifiers are used only for
+participant grouping and graph topology, never as predictor values or learned
+embeddings. Whole participants are held out. GNN fitting, fill statistics,
+category vocabularies, feature scaling, and supervised ridge regression use
+training participants only. The comparison uses the same fixed ridge model and
+the exact same held-out rows with observed LH/estrogen in both conditions:
+training-partition median/mode fills plus indicators versus GNN fills for
+originally missing self-reports plus the same original indicators. GNN imputed
+values replace null inputs only. Ridge fits `log1p`-transformed targets, then
+predictions are inverse transformed and scored on the original hormone scale.
+There is no target-row filtering by condition, complete-case selection,
+participant model feature, or hyperparameter search.
+
+The supplied archive evaluation found negligible aggregate differences:
+GNN-imputed self-reports had slightly higher participant-equal MAE and RMSE
+than median/mode fill for both LH and estrogen. See
+[`reports/mcphases-hormone-prediction-results.md`](reports/mcphases-hormone-prediction-results.md)
+for aggregate counts and mean ± sample standard deviation. This small
+42-participant study does not demonstrate a useful improvement, clinical
+prediction, causal association, lab validity, or recovery of naturally missing
+inputs.
+
 ### Example multi-seed report
 
 The following report was produced with 600 synthetic patients per run, 30%
