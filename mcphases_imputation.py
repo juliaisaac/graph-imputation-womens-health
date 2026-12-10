@@ -1251,24 +1251,218 @@ def _ridge_predict(train_x, train_y, test_x, alpha=10.0):
     return np.maximum(0.0, np.expm1(log_predictions))
 
 
-def run_hormone_prediction_cv(
-    archive_path, folds=5, seed=41, gnn_epochs=35, embedding_dim=24,
-    ridge_alpha=10.0,
+def _prediction_designs(fit_rows, test_rows, model, fills, categories):
+    train_predictions = model.predict_training()
+    test_predictions = model.predict(test_rows)
+    train_filled = _fill_self_reports(fit_rows, fills)
+    test_filled = _fill_self_reports(test_rows, fills)
+    train_gnn_filled = _fill_self_reports(fit_rows, fills, train_predictions)
+    test_gnn_filled = _fill_self_reports(test_rows, fills, test_predictions)
+    return {
+        "train_median_mode": _make_self_report_design(
+            fit_rows, train_filled, categories
+        ),
+        "gnn_imputed": _make_self_report_design(
+            fit_rows, train_gnn_filled, categories
+        ),
+    }, {
+        "train_median_mode": _make_self_report_design(
+            test_rows, test_filled, categories
+        ),
+        "gnn_imputed": _make_self_report_design(
+            test_rows, test_gnn_filled, categories
+        ),
+    }
+
+
+def _mean_participant_mae(records):
+    errors = defaultdict(list)
+    for participant, actual, predicted in records:
+        errors[participant].append(abs(float(actual) - float(predicted)))
+    return float(np.mean([
+        np.mean(participant_errors) for participant_errors in errors.values()
+    ])) if errors else float("inf")
+
+
+def _select_gnn_architecture(
+    source_rows, input_rows, fit_indices, seed, inner_folds, gnn_epochs,
+    ridge_alpha, architecture_configs,
 ):
-    """Compare ridge hormone prediction from raw vs GNN-imputed self-reports."""
-    if not 0 < folds:
-        raise ValueError("folds must be positive")
-    if gnn_epochs < 1 or embedding_dim < 1 or ridge_alpha <= 0:
-        raise ValueError("GNN settings and ridge alpha must be positive")
+    """Choose architecture using nested participant-held-out predictions only."""
+    fit_participants = sorted({
+        source_rows[index]["participant"] for index in fit_indices
+    })
+    validation_folds = _folds(fit_participants, inner_folds, seed)
+    score_records = {
+        config["name"]: {
+            target: {"baseline": [], "gnn": []}
+            for target in HORMONE_TARGETS
+        }
+        for config in architecture_configs
+    }
+    for inner_fold, validation_participants in enumerate(validation_folds):
+        inner_fit_indices = [
+            index for index in fit_indices
+            if source_rows[index]["participant"] not in validation_participants
+        ]
+        inner_validation_indices = [
+            index for index in fit_indices
+            if source_rows[index]["participant"] in validation_participants
+        ]
+        inner_fit_rows = [input_rows[index] for index in inner_fit_indices]
+        inner_validation_rows = [
+            input_rows[index] for index in inner_validation_indices
+        ]
+        fills, categories = _fit_self_report_fills(inner_fit_rows)
+        train_targets = {
+            target: np.asarray([
+                source_rows[index]["values"][target]
+                for index in inner_fit_indices
+            ], dtype=object)
+            for target in HORMONE_TARGETS
+        }
+        train_observed = {
+            target: np.asarray([
+                _present(value) for value in values
+            ], dtype=bool)
+            for target, values in train_targets.items()
+        }
+        validation_targets = {
+            target: [
+                (local, source_rows[index]["participant"],
+                 source_rows[index]["values"][target])
+                for local, index in enumerate(inner_validation_indices)
+                if _present(source_rows[index]["values"][target])
+            ]
+            for target in HORMONE_TARGETS
+        }
+
+        for config in architecture_configs:
+            model = HeterogeneousGraphImputer(
+                inner_fit_rows,
+                embedding_dim=config["embedding_dim"],
+                seed=seed + inner_fold,
+                use_participant_edges=config["use_participant_edges"],
+                use_temporal_edges=config["use_temporal_edges"],
+                features=SELF_REPORT_INPUT_FIELDS,
+            ).fit(epochs=gnn_epochs)
+            train_designs, validation_designs = _prediction_designs(
+                inner_fit_rows, inner_validation_rows, model, fills, categories
+            )
+            for target in HORMONE_TARGETS:
+                observed = train_observed[target]
+                if not observed.any() or not validation_targets[target]:
+                    continue
+                train_y = np.asarray(train_targets[target][observed], dtype=float)
+                target_entries = validation_targets[target]
+                validation_local = [entry[0] for entry in target_entries]
+                participants = [entry[1] for entry in target_entries]
+                actual = [float(entry[2]) for entry in target_entries]
+                for condition, condition_key in (
+                    ("train_median_mode", "baseline"),
+                    ("gnn_imputed", "gnn"),
+                ):
+                    predictions = _ridge_predict(
+                        train_designs[condition][observed],
+                        train_y,
+                        validation_designs[condition][validation_local],
+                        alpha=ridge_alpha,
+                    )
+                    score_records[config["name"]][target][condition_key].extend(
+                        (participant, observed_value, float(prediction))
+                        for participant, observed_value, prediction in zip(
+                            participants, actual, predictions
+                        )
+                    )
+
+    scores = {}
+    for config in architecture_configs:
+        per_target_ratios = []
+        for target in HORMONE_TARGETS:
+            baseline_error = _mean_participant_mae(
+                score_records[config["name"]][target]["baseline"]
+            )
+            gnn_error = _mean_participant_mae(
+                score_records[config["name"]][target]["gnn"]
+            )
+            if not math.isfinite(baseline_error) or baseline_error <= 0:
+                raise ValueError("inner validation baseline has no usable target support")
+            if not math.isfinite(gnn_error):
+                raise ValueError("inner validation GNN has no usable target support")
+            per_target_ratios.append(gnn_error / baseline_error)
+        scores[config["name"]] = float(np.mean(per_target_ratios))
+    selected_name = min(scores, key=lambda name: (scores[name], name))
+    selected = next(config for config in architecture_configs
+                    if config["name"] == selected_name)
+    return selected, scores
+
+
+def run_hormone_prediction_cv(
+    archive_path, folds=5, seed=41, gnn_epochs=35, ridge_alpha=10.0,
+    inner_folds=3, architecture_configs=None,
+):
+    """Nested participant-CV architecture search for hormone prediction."""
+    if folds < 2:
+        raise ValueError("outer folds must be at least two")
+    if inner_folds < 2:
+        raise ValueError("inner folds must be at least two")
+    if gnn_epochs < 1 or ridge_alpha <= 0:
+        raise ValueError("GNN epochs and ridge alpha must be positive")
+    if architecture_configs is None:
+        architecture_configs = [
+            {
+                "name": "full_dim12",
+                "embedding_dim": 12,
+                "use_participant_edges": True,
+                "use_temporal_edges": True,
+            },
+            {
+                "name": "full_dim24",
+                "embedding_dim": 24,
+                "use_participant_edges": True,
+                "use_temporal_edges": True,
+            },
+            {
+                "name": "no_participant_edges_dim24",
+                "embedding_dim": 24,
+                "use_participant_edges": False,
+                "use_temporal_edges": True,
+            },
+            {
+                "name": "no_temporal_edges_dim24",
+                "embedding_dim": 24,
+                "use_participant_edges": True,
+                "use_temporal_edges": False,
+            },
+            {
+                "name": "feature_only_dim24",
+                "embedding_dim": 24,
+                "use_participant_edges": False,
+                "use_temporal_edges": False,
+            },
+        ]
+    if len(architecture_configs) < 1:
+        raise ValueError("architecture search requires at least one configuration")
+    if len({config["name"] for config in architecture_configs}) != len(architecture_configs):
+        raise ValueError("architecture names must be unique")
+    for config in architecture_configs:
+        if (
+            config["embedding_dim"] < 1
+            or type(config["use_participant_edges"]) is not bool
+            or type(config["use_temporal_edges"]) is not bool
+        ):
+            raise ValueError("invalid GNN architecture configuration")
     dataset = load_daily_data(archive_path)
     source_rows = dataset["rows"]
     input_rows = _self_report_only_rows(source_rows)
     participants = sorted({row["participant"] for row in source_rows})
     test_folds = _folds(participants, folds, seed)
     records = {
-        target: {"train_median_mode": [], "gnn_imputed": []}
+        target: {"train_median_mode": [], "tuned_gnn_imputed": []}
         for target in HORMONE_TARGETS
     }
+    architecture_selections = Counter()
+    selected_dimensions = Counter()
     for fold_number, test_participants in enumerate(test_folds):
         fit_indices = [
             index for index, row in enumerate(source_rows)
@@ -1281,40 +1475,29 @@ def run_hormone_prediction_cv(
         fit_rows = [input_rows[index] for index in fit_indices]
         test_rows = [input_rows[index] for index in test_indices]
         train_fills, categories = _fit_self_report_fills(fit_rows)
-
+        selected_architecture, _ = _select_gnn_architecture(
+            source_rows,
+            input_rows,
+            fit_indices,
+            seed + 1009 * (fold_number + 1),
+            inner_folds,
+            gnn_epochs,
+            ridge_alpha,
+            architecture_configs,
+        )
+        architecture_selections[selected_architecture["name"]] += 1
+        selected_dimensions[str(selected_architecture["embedding_dim"])] += 1
         gnn = HeterogeneousGraphImputer(
             fit_rows,
-            embedding_dim=embedding_dim,
+            embedding_dim=selected_architecture["embedding_dim"],
             seed=seed + fold_number,
+            use_participant_edges=selected_architecture["use_participant_edges"],
+            use_temporal_edges=selected_architecture["use_temporal_edges"],
             features=SELF_REPORT_INPUT_FIELDS,
         ).fit(epochs=gnn_epochs)
-        train_gnn_predictions = gnn.predict_training()
-        test_gnn_predictions = gnn.predict(test_rows)
-
-        train_filled = _fill_self_reports(fit_rows, train_fills)
-        test_filled = _fill_self_reports(test_rows, train_fills)
-        train_gnn_filled = _fill_self_reports(
-            fit_rows, train_fills, train_gnn_predictions
+        train_designs, test_designs = _prediction_designs(
+            fit_rows, test_rows, gnn, train_fills, categories
         )
-        test_gnn_filled = _fill_self_reports(
-            test_rows, train_fills, test_gnn_predictions
-        )
-        train_designs = {
-            "train_median_mode": _make_self_report_design(
-                fit_rows, train_filled, categories
-            ),
-            "gnn_imputed": _make_self_report_design(
-                fit_rows, train_gnn_filled, categories
-            ),
-        }
-        test_designs = {
-            "train_median_mode": _make_self_report_design(
-                test_rows, test_filled, categories
-            ),
-            "gnn_imputed": _make_self_report_design(
-                test_rows, test_gnn_filled, categories
-            ),
-        }
         for target in HORMONE_TARGETS:
             train_target = np.asarray([
                 source_rows[index]["values"][target]
@@ -1340,11 +1523,14 @@ def run_hormone_prediction_cv(
                 source_rows[test_indices[local]]["participant"]
                 for local in test_observed_local
             ]
-            for condition in ("train_median_mode", "gnn_imputed"):
+            for condition, design_condition in (
+                ("train_median_mode", "train_median_mode"),
+                ("tuned_gnn_imputed", "gnn_imputed"),
+            ):
                 prediction = _ridge_predict(
-                    train_designs[condition][train_observed],
+                    train_designs[design_condition][train_observed],
                     train_y,
-                    test_designs[condition][test_observed_local],
+                    test_designs[design_condition][test_observed_local],
                     alpha=ridge_alpha,
                 )
                 records[target][condition].extend(
@@ -1373,7 +1559,18 @@ def run_hormone_prediction_cv(
             "folds": folds,
             "seed": seed,
             "gnn_epochs": gnn_epochs,
-            "embedding_dim": embedding_dim,
+            "inner_participant_folds": inner_folds,
+            "architecture_search": [
+                {
+                    "name": config["name"],
+                    "embedding_dim": config["embedding_dim"],
+                    "participant_edges": config["use_participant_edges"],
+                    "temporal_edges": config["use_temporal_edges"],
+                }
+                for config in architecture_configs
+            ],
+            "selected_architecture_counts": dict(architecture_selections),
+            "selected_embedding_dimension_counts": dict(selected_dimensions),
             "ridge_alpha": ridge_alpha,
             "target_transform": "log1p fit; inverse-transformed predictions scored on original scale",
             "target_measurement_note": (
@@ -1709,8 +1906,10 @@ def hormone_prediction_to_markdown(summary):
         f"- Participants: {metadata['participant_count']}",
         f"- Daily rows: {metadata['daily_row_count']}",
         f"- Participant-level folds: {metadata['folds']}",
-        f"- GNN: {metadata['gnn_epochs']} epochs, "
-        f"{metadata['embedding_dim']}-dimensional shared inductive encoder",
+        f"- GNN: {metadata['gnn_epochs']} epochs; nested inner-CV selected from "
+        f"{len(metadata['architecture_search'])} architecture configurations",
+        f"- Selected architecture counts across outer folds: "
+        f"{metadata['selected_architecture_counts']}",
         f"- Supervised ridge alpha: {metadata['ridge_alpha']}",
         f"- Target fit: {metadata['target_transform']}",
         "- Predictors: self-reported flow volume/color, appetite, exercise level, "
@@ -1722,6 +1921,13 @@ def hormone_prediction_to_markdown(summary):
         "- Hormone targets are device-measured LH and estrogen, not independently "
         "lab-validated ground truth.",
         "- PdG is excluded because it is null in about 67% of daily rows.",
+        "- Architecture selection uses inner participant-held-out CV within each "
+        "outer training partition. The fixed ridge model and alpha are not tuned; "
+        "selection minimizes the average LH/estrogen participant-equal validation "
+        "MAE ratio versus the median/mode condition.",
+        "- Search varies embedding dimension (12 vs 24) and removes participant "
+        "and/or temporal message relations. Outer test participants do not affect "
+        "architecture selection.",
         "- Metrics are computed per participant, then summarized as mean ± sample "
         "standard deviation across participants; units are the original hormone "
         "scale.",
@@ -1736,7 +1942,7 @@ def hormone_prediction_to_markdown(summary):
         participant_counts = {result["participants"] for result in conditions.values()}
         if len(target_counts) != 1 or len(participant_counts) != 1:
             raise ValueError("prediction conditions do not share held-out targets")
-        for condition in ("train_median_mode", "gnn_imputed"):
+        for condition in ("train_median_mode", "tuned_gnn_imputed"):
             result = conditions[condition]
             metrics = result["metrics"]
             lines.append(
@@ -1779,7 +1985,6 @@ def main():
             folds=args.folds,
             seed=args.seed,
             gnn_epochs=args.gnn_epochs,
-            embedding_dim=args.embedding_dim,
         )
     else:
         summary = run_cross_validation(

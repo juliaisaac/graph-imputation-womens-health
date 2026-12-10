@@ -25,6 +25,7 @@ from mcphases_imputation import (
     _participant_neighbors,
     _profile_similarity,
     _ridge_predict,
+    _select_gnn_architecture,
     _self_report_only_rows,
     _temporal_neighbors,
     load_daily_data,
@@ -404,7 +405,17 @@ class McphasesImputationTests(unittest.TestCase):
                 intervals=("Interval 1", "Interval 2"),
             )
             result = run_hormone_prediction_cv(
-                archive_path, folds=4, seed=7, gnn_epochs=2, embedding_dim=8
+                archive_path,
+                folds=4,
+                seed=7,
+                gnn_epochs=2,
+                inner_folds=2,
+                architecture_configs=[{
+                    "name": "fixture",
+                    "embedding_dim": 8,
+                    "use_participant_edges": True,
+                    "use_temporal_edges": True,
+                }],
             )
 
         self.assertEqual(
@@ -418,23 +429,67 @@ class McphasesImputationTests(unittest.TestCase):
         self.assertTrue(
             result["evaluation"]["same_observed_held_out_targets_for_all_conditions"]
         )
+        self.assertEqual(
+            result["evaluation"]["selected_architecture_counts"], {"fixture": 4}
+        )
         for target in ("lh", "estrogen"):
             conditions = result["targets"][target]
-            self.assertEqual(set(conditions), {"train_median_mode", "gnn_imputed"})
+            self.assertEqual(
+                set(conditions), {"train_median_mode", "tuned_gnn_imputed"}
+            )
             self.assertEqual(
                 conditions["train_median_mode"]["targets"],
-                conditions["gnn_imputed"]["targets"],
+                conditions["tuned_gnn_imputed"]["targets"],
             )
             self.assertEqual(
                 conditions["train_median_mode"]["participants"],
-                conditions["gnn_imputed"]["participants"],
+                conditions["tuned_gnn_imputed"]["participants"],
             )
             self.assertEqual(
                 conditions["train_median_mode"]["targets"], 8 * 6 * 2
             )
             self.assertEqual(
-                set(conditions["gnn_imputed"]["metrics"]), {"mae", "rmse"}
+                set(conditions["tuned_gnn_imputed"]["metrics"]), {"mae", "rmse"}
             )
+
+    def test_outer_held_out_hormones_do_not_affect_architecture_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive_path = Path(directory) / "fixture.zip"
+            _fixture_archive(archive_path, participant_count=8, days=4)
+            source_rows = load_daily_data(archive_path)["rows"]
+        input_rows = _self_report_only_rows(source_rows)
+        held_out_participants = {"participant-6", "participant-7"}
+        fit_indices = [
+            index for index, row in enumerate(source_rows)
+            if row["participant"] not in held_out_participants
+        ]
+        configs = [
+            {
+                "name": "full",
+                "embedding_dim": 4,
+                "use_participant_edges": True,
+                "use_temporal_edges": True,
+            },
+            {
+                "name": "feature_only",
+                "embedding_dim": 4,
+                "use_participant_edges": False,
+                "use_temporal_edges": False,
+            },
+        ]
+        selected_before, scores_before = _select_gnn_architecture(
+            source_rows, input_rows, fit_indices, 31, 2, 1, 10.0, configs
+        )
+        for row in source_rows:
+            if row["participant"] in held_out_participants:
+                row["values"]["lh"] = 1_000_000.0
+                row["values"]["estrogen"] = 2_000_000.0
+        selected_after, scores_after = _select_gnn_architecture(
+            source_rows, _self_report_only_rows(source_rows), fit_indices,
+            31, 2, 1, 10.0, configs,
+        )
+        self.assertEqual(selected_before, selected_after)
+        self.assertEqual(scores_before, scores_after)
 
     def test_held_out_hormone_labels_cannot_change_supervised_predictions(self):
         with tempfile.TemporaryDirectory() as directory:

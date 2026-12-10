@@ -233,13 +233,23 @@ Run locally with the same archive and outer split seed:
 
 ```sh
 python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
-  --folds 5 --seed 41 --gnn-epochs 35 --embedding-dim 24
+  --folds 5 --seed 41 --gnn-epochs 35
 ```
+
+The GNN architecture is selected inside each outer training fold by three-fold
+participant-held-out validation. The small, predeclared search compares 12 vs
+24-dimensional embeddings and full, no-participant-edge, no-temporal-edge, and
+feature-only message passing (five configurations total). Selection minimizes
+the mean of LH and estrogen inner-validation participant-equal MAE ratios
+(GNN-imputed versus median/mode-filled inputs). The outer test participants do
+not influence architecture choice. Ridge alpha and all regression settings
+remain fixed; no broad hyperparameter search is performed.
+
 Regenerate the checked-in aggregate-only report with:
 
 ```sh
 python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
-  --folds 5 --seed 41 --gnn-epochs 35 --embedding-dim 24 \
+  --folds 5 --seed 41 --gnn-epochs 35 \
   > reports/mcphases-hormone-prediction-results.md
 ```
 
@@ -257,16 +267,21 @@ originally missing self-reports plus the same original indicators. GNN imputed
 values replace null inputs only. Ridge fits `log1p`-transformed targets, then
 predictions are inverse transformed and scored on the original hormone scale.
 There is no target-row filtering by condition, complete-case selection,
-participant model feature, or hyperparameter search.
+or participant model feature. The architecture selection described above uses
+inner training-participant folds; no outer held-out target labels participate
+in tuning.
 
-The supplied archive evaluation found negligible aggregate differences:
-GNN-imputed self-reports had slightly higher participant-equal MAE and RMSE
-than median/mode fill for both LH and estrogen. See
+The tuned supplied-archive evaluation compares the selected architecture from
+each outer fold to median/mode fill. See
 [`reports/mcphases-hormone-prediction-results.md`](reports/mcphases-hormone-prediction-results.md)
-for aggregate counts and mean ± sample standard deviation. This small
-42-participant study does not demonstrate a useful improvement, clinical
-prediction, causal association, lab validity, or recovery of naturally missing
-inputs.
+for selected architecture counts and aggregate metrics. The inner search chose
+feature-only message passing in two outer folds, the full graph in one, and no
+participant edges in two; it selected 24-dimensional embeddings in all five.
+The tuned model's participant-equal mean errors were nearly unchanged: estrogen
+MAE was 70.72 versus 70.72 for median/mode fill, while LH MAE was 3.388 versus
+3.392. This small, 42-participant study does not demonstrate a useful or
+reliable improvement, clinical prediction, causal association, lab validity,
+or recovery of naturally missing inputs.
 
 ### Example multi-seed report
 
