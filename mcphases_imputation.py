@@ -1399,7 +1399,7 @@ def _select_gnn_architecture(
 
 def run_hormone_prediction_cv(
     archive_path, folds=5, seed=41, gnn_epochs=35, ridge_alpha=10.0,
-    inner_folds=3, architecture_configs=None,
+    inner_folds=3, architecture_configs=None, include_pdg_exploratory=False,
 ):
     """Nested participant-CV architecture search for hormone prediction."""
     if folds < 2:
@@ -1454,12 +1454,15 @@ def run_hormone_prediction_cv(
             raise ValueError("invalid GNN architecture configuration")
     dataset = load_daily_data(archive_path)
     source_rows = dataset["rows"]
+    prediction_targets = HORMONE_TARGETS + (
+        ("pdg",) if include_pdg_exploratory else ()
+    )
     input_rows = _self_report_only_rows(source_rows)
     participants = sorted({row["participant"] for row in source_rows})
     test_folds = _folds(participants, folds, seed)
     records = {
         target: {"train_median_mode": [], "tuned_gnn_imputed": []}
-        for target in HORMONE_TARGETS
+        for target in prediction_targets
     }
     architecture_selections = Counter()
     selected_dimensions = Counter()
@@ -1498,7 +1501,7 @@ def run_hormone_prediction_cv(
         train_designs, test_designs = _prediction_designs(
             fit_rows, test_rows, gnn, train_fills, categories
         )
-        for target in HORMONE_TARGETS:
+        for target in prediction_targets:
             train_target = np.asarray([
                 source_rows[index]["values"][target]
                 for index in fit_indices
@@ -1541,7 +1544,26 @@ def run_hormone_prediction_cv(
                 )
 
     target_results = {}
-    for target in HORMONE_TARGETS:
+    target_support = {}
+    for target in prediction_targets:
+        observed_rows = [
+            row for row in source_rows if _present(row["values"][target])
+        ]
+        observed_by_participant = Counter(
+            row["participant"] for row in observed_rows
+        )
+        target_support[target] = {
+            "observed_daily_rows": len(observed_rows),
+            "daily_row_coverage_percent": (
+                100.0 * len(observed_rows) / len(source_rows)
+                if source_rows else 0.0
+            ),
+            "participants_with_observations": len(observed_by_participant),
+            "participant_coverage_percent": (
+                100.0 * len(observed_by_participant) / len(participants)
+                if participants else 0.0
+            ),
+        }
         target_results[target] = {
             condition: _aggregate_participant_metrics(values, target)
             for condition, values in records[target].items()
@@ -1560,6 +1582,8 @@ def run_hormone_prediction_cv(
             "seed": seed,
             "gnn_epochs": gnn_epochs,
             "inner_participant_folds": inner_folds,
+            "architecture_selection_targets": list(HORMONE_TARGETS),
+            "exploratory_targets": ["pdg"] if include_pdg_exploratory else [],
             "architecture_search": [
                 {
                     "name": config["name"],
@@ -1574,7 +1598,7 @@ def run_hormone_prediction_cv(
             "ridge_alpha": ridge_alpha,
             "target_transform": "log1p fit; inverse-transformed predictions scored on original scale",
             "target_measurement_note": (
-                "device-measured LH and estrogen, not independently lab-validated"
+                "device-measured wearable hormone values, not independently lab-validated"
             ),
             "input_features": list(SELF_REPORT_INPUT_FIELDS),
             "excluded_predictor_columns": ["lh", "estrogen", "pdg", "phase"],
@@ -1583,9 +1607,12 @@ def run_hormone_prediction_cv(
                 "metric aggregation; never encoded as a model feature or embedding"
             ),
             "same_observed_held_out_targets_for_all_conditions": True,
-            "pdg_excluded_reason": (
-                "about 67% null in daily rows; primary targets were preselected LH and estrogen"
+            "pdg_note": (
+                "exploratory only; sparse daily coverage, excluded from architecture "
+                "selection which uses LH and estrogen"
+                if include_pdg_exploratory else None
             ),
+            "target_support": target_support,
             "conditions": list(records[HORMONE_TARGETS[0]]),
         },
         "targets": target_results,
@@ -1896,6 +1923,7 @@ def to_markdown(summary):
 
 def hormone_prediction_to_markdown(summary):
     metadata = summary["evaluation"]
+    includes_pdg = "pdg" in summary["targets"]
     lines = [
         "# Predicting device-measured hormones from self-reported inputs",
         "",
@@ -1918,13 +1946,21 @@ def hormone_prediction_to_markdown(summary):
         "predictor design. Participant identifiers only define CV/graph grouping "
         "and participant-level metrics; no identifier values or embeddings are "
         "features.",
-        "- Hormone targets are device-measured LH and estrogen, not independently "
+        "- Hormone targets are device-measured wearable values, not independently "
         "lab-validated ground truth.",
-        "- PdG is excluded because it is null in about 67% of daily rows.",
+        (
+            "- PdG is exploratory only because daily coverage is sparse; it is "
+            "scored on the same held-out participant folds but does not influence "
+            "architecture selection."
+            if includes_pdg else
+            "- PdG is excluded because daily coverage is sparse; use "
+            "`--include-pdg-exploratory` to add it without changing architecture "
+            "selection."
+        ),
         "- Architecture selection uses inner participant-held-out CV within each "
-        "outer training partition. The fixed ridge model and alpha are not tuned; "
-        "selection minimizes the average LH/estrogen participant-equal validation "
-        "MAE ratio versus the median/mode condition.",
+        "outer training partition, minimizing the average LH/estrogen "
+        "participant-equal validation MAE ratio versus median/mode filling. The "
+        "fixed ridge model and alpha are not tuned; PdG does not affect selection.",
         "- Search varies embedding dimension (12 vs 24) and removes participant "
         "and/or temporal message relations. Outer test participants do not affect "
         "architecture selection.",
@@ -1932,11 +1968,25 @@ def hormone_prediction_to_markdown(summary):
         "standard deviation across participants; units are the original hormone "
         "scale.",
         "",
+        "## Target coverage",
+        "",
+        "| Target | Observed daily rows | Daily-row coverage | Participants with observations | Participant coverage |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for target, support in metadata["target_support"].items():
+        lines.append(
+            f"| `{target}` | {support['observed_daily_rows']} | "
+            f"{support['daily_row_coverage_percent']:.1f}% | "
+            f"{support['participants_with_observations']} | "
+            f"{support['participant_coverage_percent']:.1f}% |"
+        )
+    lines.extend([
+        "",
         "## Results",
         "",
         "| Target | Condition | Observed held-out targets | Participants | MAE | RMSE |",
         "|---|---|---:|---:|---:|---:|",
-    ]
+    ])
     for target, conditions in summary["targets"].items():
         target_counts = {result["targets"] for result in conditions.values()}
         participant_counts = {result["participants"] for result in conditions.values()}
@@ -1977,14 +2027,22 @@ def main():
         action="store_true",
         help="evaluate LH/estrogen prediction from self-report-only inputs",
     )
+    parser.add_argument(
+        "--include-pdg-exploratory",
+        action="store_true",
+        help="also evaluate exploratory PdG prediction (requires --hormone-prediction)",
+    )
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args()
+    if args.include_pdg_exploratory and not args.hormone_prediction:
+        parser.error("--include-pdg-exploratory requires --hormone-prediction")
     if args.hormone_prediction:
         summary = run_hormone_prediction_cv(
             args.archive,
             folds=args.folds,
             seed=args.seed,
             gnn_epochs=args.gnn_epochs,
+            include_pdg_exploratory=args.include_pdg_exploratory,
         )
     else:
         summary = run_cross_validation(

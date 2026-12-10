@@ -21,6 +21,7 @@ from mcphases_imputation import (
     _feature_type,
     _fit_feature_statistics,
     _folds,
+    hormone_prediction_to_markdown,
     _make_self_report_design,
     _participant_neighbors,
     _profile_similarity,
@@ -410,6 +411,7 @@ class McphasesImputationTests(unittest.TestCase):
                 seed=7,
                 gnn_epochs=2,
                 inner_folds=2,
+                include_pdg_exploratory=True,
                 architecture_configs=[{
                     "name": "fixture",
                     "embedding_dim": 8,
@@ -430,9 +432,13 @@ class McphasesImputationTests(unittest.TestCase):
             result["evaluation"]["same_observed_held_out_targets_for_all_conditions"]
         )
         self.assertEqual(
+            result["evaluation"]["architecture_selection_targets"], ["lh", "estrogen"]
+        )
+        self.assertEqual(result["evaluation"]["exploratory_targets"], ["pdg"])
+        self.assertEqual(
             result["evaluation"]["selected_architecture_counts"], {"fixture": 4}
         )
-        for target in ("lh", "estrogen"):
+        for target in ("lh", "estrogen", "pdg"):
             conditions = result["targets"][target]
             self.assertEqual(
                 set(conditions), {"train_median_mode", "tuned_gnn_imputed"}
@@ -445,12 +451,19 @@ class McphasesImputationTests(unittest.TestCase):
                 conditions["train_median_mode"]["participants"],
                 conditions["tuned_gnn_imputed"]["participants"],
             )
-            self.assertEqual(
-                conditions["train_median_mode"]["targets"], 8 * 6 * 2
-            )
+            expected_targets = 8 * 6 * 2 if target != "pdg" else 8 * 5 * 2
+            self.assertEqual(conditions["train_median_mode"]["targets"], expected_targets)
             self.assertEqual(
                 set(conditions["tuned_gnn_imputed"]["metrics"]), {"mae", "rmse"}
             )
+        self.assertEqual(
+            result["evaluation"]["target_support"]["pdg"]
+            ["participants_with_observations"],
+            8,
+        )
+        report = hormone_prediction_to_markdown(result)
+        self.assertIn("| `pdg` |", report)
+        self.assertIn("does not influence architecture selection", report)
 
     def test_outer_held_out_hormones_do_not_affect_architecture_selection(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -484,6 +497,7 @@ class McphasesImputationTests(unittest.TestCase):
             if row["participant"] in held_out_participants:
                 row["values"]["lh"] = 1_000_000.0
                 row["values"]["estrogen"] = 2_000_000.0
+                row["values"]["pdg"] = 3_000_000.0
         selected_after, scores_after = _select_gnn_architecture(
             source_rows, _self_report_only_rows(source_rows), fit_indices,
             31, 2, 1, 10.0, configs,

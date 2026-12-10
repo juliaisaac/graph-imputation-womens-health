@@ -223,17 +223,16 @@ python3 mcphases_imputation.py "$MCPHASES_ZIP" \
 ### Downstream hormone prediction from self-reports
 
 This separate experiment asks whether GNN-imputed self-reported fields improve
-prediction of device-measured LH and estrogen. It is not hormone imputation:
-the targets are retained only as supervised labels, and these wearable-derived
-measurements are not independently lab-validated. PdG is omitted from this
-comparison because it is null in about 67% of daily rows, leaving substantially
-less support.
+prediction of device-measured LH and estrogen. PdG can be added as an explicitly
+exploratory target because it has substantially lower daily coverage. This is
+not hormone imputation: targets are supervised labels, and wearable-derived
+measurements are not independently lab-validated.
 
 Run locally with the same archive and outer split seed:
 
 ```sh
 python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
-  --folds 5 --seed 41 --gnn-epochs 35
+  --include-pdg-exploratory --folds 5 --seed 41 --gnn-epochs 35
 ```
 
 The GNN architecture is selected inside each outer training fold by three-fold
@@ -249,7 +248,7 @@ Regenerate the checked-in aggregate-only report with:
 
 ```sh
 python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
-  --folds 5 --seed 41 --gnn-epochs 35 \
+  --include-pdg-exploratory --folds 5 --seed 41 --gnn-epochs 35 \
   > reports/mcphases-hormone-prediction-results.md
 ```
 
@@ -261,7 +260,7 @@ participant grouping and graph topology, never as predictor values or learned
 embeddings. Whole participants are held out. GNN fitting, fill statistics,
 category vocabularies, feature scaling, and supervised ridge regression use
 training participants only. The comparison uses the same fixed ridge model and
-the exact same held-out rows with observed LH/estrogen in both conditions:
+the exact same held-out rows with observed target values in both conditions:
 training-partition median/mode fills plus indicators versus GNN fills for
 originally missing self-reports plus the same original indicators. GNN imputed
 values replace null inputs only. Ridge fits `log1p`-transformed targets, then
@@ -272,16 +271,19 @@ inner training-participant folds; no outer held-out target labels participate
 in tuning.
 
 The tuned supplied-archive evaluation compares the selected architecture from
-each outer fold to median/mode fill. See
+each outer fold to median/mode fill. PdG does not influence architecture
+selection, which remains based on LH and estrogen, and its result is exploratory
+because it is observed in only 1,864 of 5,659 daily rows (32.9%) and for 20 of
+42 participants (47.6%). For PdG, participant-equal MAE was 4.761 ± 1.974 with
+median/mode fill and 4.786 ± 1.968 with GNN imputation; RMSE was 7.259 ± 2.814
+and 7.269 ± 2.801, respectively. These results show no improvement, and the
+limited participant coverage makes this exploratory estimate especially
+uncertain. See
 [`reports/mcphases-hormone-prediction-results.md`](reports/mcphases-hormone-prediction-results.md)
-for selected architecture counts and aggregate metrics. The inner search chose
-feature-only message passing in two outer folds, the full graph in one, and no
-participant edges in two; it selected 24-dimensional embeddings in all five.
-The tuned model's participant-equal mean errors were nearly unchanged: estrogen
-MAE was 70.72 versus 70.72 for median/mode fill, while LH MAE was 3.388 versus
-3.392. This small, 42-participant study does not demonstrate a useful or
-reliable improvement, clinical prediction, causal association, lab validity,
-or recovery of naturally missing inputs.
+for selected architecture counts, target coverage, and aggregate metrics. This
+small, 42-participant study does not establish a useful or reliable improvement,
+clinical prediction, causal association, lab validity, or recovery of naturally
+missing inputs.
 
 ### Example multi-seed report
 
