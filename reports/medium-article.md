@@ -28,7 +28,7 @@ Why consider a graph at all? A daily value can depend on several contexts at onc
 
 A table-based model can use these too, but a graph makes the relationships explicit and allows different message functions for each relationship. The design is inspired by inductive graph learning and heterogeneous message passing—not a claim that this particular architecture is unprecedented.
 
-![Diagram of feature, daily, and participant nodes with temporal and peer links](figures/mcphases-heterogeneous-graph.svg)
+![Diagram of feature, daily, and participant nodes with temporal and peer links](figures/mcphases-heterogeneous-graph.png)
 
 *Figure 1. The graph encodes the relationships we want the model to use. Typed visible values send messages to daily nodes; calendar-adjacent days connect only within the same participant and interval; daily nodes pool into participant nodes; and participants exchange messages through similarity links based on visible profiles. A missing calendar day remains a gap.*
 
@@ -42,7 +42,11 @@ The outputs are typed to match the targets. Hormone values are nonnegative conti
 
 ### A PyG view of the heterogeneous graph
 
-In PyG, a `HeteroData` object gives each node and relation its own typed store. The following is a schema sketch; `visible_value_features` and the edge lists must be built from the current training/inference visibility mask.
+In PyG, a `HeteroData` object gives each node and relation its own typed store.
+The first snippet is **schema pseudocode, not a runnable cell**: names such as
+`day_features` and `visible_value_edges` stand for tensors that a real data
+pipeline must construct. The runnable synthetic example is in the Colab
+notebook.
 
 ```python
 from torch_geometric.data import HeteroData
@@ -71,7 +75,10 @@ In an implementation, the feature-value nodes carry a field type and the visible
 
 ### Relation-specific message passing
 
-The next snippet shows one way to express relation-specific aggregation in PyG. It is illustrative: the actual study's NumPy encoder uses relation-specific matrices and explicit backpropagation.
+The next snippet is an **API sketch, not a complete model**: it illustrates
+PyG's relation-specific aggregation, but requires initialized node tensors and
+a matching `HeteroData` graph before it can run. The actual study's NumPy
+encoder uses relation-specific matrices and explicit backpropagation.
 
 ```python
 import torch.nn as nn
@@ -106,7 +113,12 @@ Relation types matter here. A temporal message means “nearby day,” while a p
 
 ### Mask the input before building the graph
 
-Self-supervision creates targets from observed cells only. If `observed_mask` distinguishes recorded values from true nulls, the training mask is sampled from `observed_mask`; the model input uses only the visible subset. The scoring mask is the artificially hidden subset.
+This last snippet is **training-loop pseudocode**: `observed_mask`,
+`sampled_mask`, `rows`, and `target_values` must come from the caller's
+preprocessing pipeline. Self-supervision creates targets from observed cells
+only. If `observed_mask` distinguishes recorded values from true nulls, the
+training mask is sampled from `observed_mask`; the model input uses only the
+visible subset. The scoring mask is the artificially hidden subset.
 
 ```python
 import torch
@@ -140,7 +152,7 @@ We tested three artificial missingness patterns:
 
 The evaluation compares median/mode fill, within-participant temporal interpolation, temporal and participant-profile neighbor baselines, the full multi-relational GNN, and ablations that remove participant edges, temporal edges, or both. Continuous fields use MAE/RMSE; ordinal and categorical fields use type-appropriate metrics such as ordinal MAE, macro-F1, and balanced accuracy. Metrics are first calculated per participant, then summarized as mean and sample standard deviation across participants.
 
-![Four-step participant-held-out evaluation protocol](figures/mcphases-validation.svg)
+![Four-step participant-held-out evaluation protocol](figures/mcphases-validation.png)
 
 *Figure 2. Split participants before fitting. Fit preprocessing and graph parameters on fit participants, infer on visible held-out inputs, and score only masked values that were observed in the source. The separate downstream prediction task uses an inner participant split for architecture selection; the outer held-out participants never select the architecture.*
 
@@ -170,7 +182,7 @@ We report MAE and RMSE on the original device-measured scale. The table shows pa
 
 *PdG is exploratory: it was present on only 32.9% of daily rows and for 20 of the 42 participants. The same held-out target rows were scored in both conditions.*
 
-![Percent change in participant-equal MAE from median/mode fill](figures/mcphases-hormone-mae-change.svg)
+![Percent change in participant-equal MAE from median/mode fill](figures/mcphases-hormone-mae-change.png)
 
 *Figure 3. Relative MAE change after GNN imputation is close to zero for estrogen and LH and slightly positive for PdG. The small differences do not demonstrate a useful gain; the PdG estimate is especially uncertain because fewer participants contribute observed targets.*
 
@@ -212,7 +224,13 @@ The outputs are aggregate summaries. Keep the ZIP and any local inventory output
 
 ### A synthetic-only PyG notebook
 
-The companion [Google Colab notebook](mcphases_graph_imputation_colab.ipynb) demonstrates the heterogeneous graph schema and masked reconstruction with generated toy values. It includes no mcPHASES rows or participant information and is not the notebook that produced the reported results. PyG is installed inside the notebook; the real credentialed archive is not used there.
+The companion [Google Colab notebook](mcphases_graph_imputation_colab.ipynb)
+demonstrates the heterogeneous graph schema and masked reconstruction with
+generated toy values. It includes no mcPHASES rows or participant information
+and is not the notebook that produced the reported results. PyG is installed
+inside the notebook; the real credentialed archive is not used there. After
+the repository branch is published, it can also be opened in Colab from
+[`reports/mcphases_graph_imputation_colab.ipynb`](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/juliaisaac-mcphases-data-inventory/reports/mcphases_graph_imputation_colab.ipynb).
 
 ## Takeaway
 
