@@ -1,94 +1,103 @@
 # When a Health Log Has Gaps, Should We Reach for a Graph Neural Network?
 
-### A leakage-aware test of temporal and participant message passing on mcPHASES—and a reminder that a clever model still has to beat a simple baseline
+### A leakage-aware study of temporal and participant message passing on mcPHASES—and a reminder that a clever model still has to beat a simple baseline
 
 **By @juliai**
 
-> **Scope and data note:** This is a research prototype, not a medical tool. mcPHASES is a credentialed PhysioNet dataset. The archive and participant-level outputs remain on an authorized local machine; they are not included in this repository or the companion Colab. The reported hormone measurements are device-recorded, not independently lab-validated.
+> **Scope and data note:** This is a research prototype, not a medical tool. mcPHASES is a credentialed PhysioNet dataset. The archive, row-level derivatives, and participant-level outputs remain on an authorized local machine; they are not included here or in the synthetic Colab notebook. The reported hormone measurements are device-recorded, not independently lab-validated.
 
-Women's health tracking data rarely arrive as tidy, complete tables. A person may log symptoms on some days and not others. Wearables may have their own gaps. A missing value is not necessarily a zero, and an empty day is not necessarily a day with no symptoms. That distinction matters before we choose a model.
+Health-tracking data are often irregular by design. A person may log symptoms on some days but not others; a wearable may miss a reading; a day may be absent from a table altogether. Those situations are not interchangeable. An explicit null means a row exists but a field has no recorded value. An absent day is a gap in the calendar. Neither means “zero symptoms.”
 
-This project asks a modest question: **when daily self-report and hormone observations are missing, can a graph neural network reconstruct values that were recorded but deliberately hidden?** A second, separate experiment asks whether imputed self-reports help predict device-measured hormone values.
+This project asks two bounded questions. First: can a model reconstruct values that were recorded and then deliberately hidden? Second: if self-reports are missing, does graph-based imputation help predict observed device-measured hormone values?
 
-The short answer is useful precisely because it is not a victory lap: on this small dataset, graph message passing was technically feasible, but it did not consistently beat simpler methods. For self-report reconstruction, within-person temporal interpolation was often the strongest method. For downstream hormone prediction, GNN imputation made essentially no difference for LH or estrogen and was slightly worse for exploratory PdG.
+The answer is deliberately modest. On this 42-participant dataset, temporal interpolation was often the strongest reconstruction baseline. A heterogeneous graph model was feasible and leakage-controlled, but it did not consistently outperform simpler methods. In the downstream task, GNN-imputed self-reports barely changed estrogen or LH error and slightly increased exploratory PdG error.
 
-That result is not a failure of the project. It is the answer to an experiment designed to let a simple baseline win.
+That negative result is the point of a careful comparison: a more elaborate model should have to earn its complexity.
 
-## What is mcPHASES, and what is the task?
+## The data and the two tasks
 
-mcPHASES is a longitudinal dataset of physiological, hormonal, and self-reported events and symptoms collected in the context of menstrual health tracking with wearables. The release used here is version 1.0.1. The daily self-report/hormone table contains **5,659 daily rows from 42 participants**. It combines heterogeneous fields: hormone measurements, ordered symptom and flow responses, and a nominal flow-color response.
+**Dataset.** mcPHASES is a longitudinal release of physiological, hormonal, and self-reported events and symptoms collected alongside menstrual-health wearables. The daily self-report and hormone table used here contains 5,659 rows from 42 participants. Its fields mix continuous device readings, ordered symptom/flow responses, and a nominal flow-color response.
 
-The task is **masked-observed reconstruction**, not prediction of pregnancy, menstrual phase, or future cycles. We begin with values that were actually observed, hide a subset, and score a model only on those hidden values. Naturally null cells and absent daily rows are not treated as zeros, and they are not counted as known targets. This lets us measure reconstruction under controlled artificial masks. It does *not* prove we can recover values that were naturally unreported.
+**Two distinct tasks.** We separate **reconstruction** from **hormone prediction**:
 
-Why consider a graph at all? A daily value can depend on several contexts at once:
+- **Reconstruction:** artificially mask an originally observed self-report or hormone value, infer it from visible information, and score only the hidden observed value. Naturally null cells and absent daily rows are never scored as known targets.
+- **Hormone prediction:** use only the 14 requested self-report fields to predict an observed LH or estrogen device reading. PdG is exploratory because it is much less available. All hormones and `phase` are excluded from imputer and predictor inputs.
 
-1. **Within-day context:** Other visible reports from the same day.
-2. **Temporal context:** Reports on immediately adjacent calendar days for the same participant and study interval.
-3. **Participant context:** Similar visible reporting profiles from other participants.
+Artificial masking measures reconstruction on values people did record. It cannot establish that the same method recovers values that were naturally unreported. The project does not predict pregnancy, phase, or future cycles; the documentation provides no pregnancy outcome labels.
 
-A table-based model can use these too, but a graph makes the relationships explicit and allows different message functions for each relationship. The design is inspired by inductive graph learning and heterogeneous message passing—not a claim that this particular architecture is unprecedented.
+Why consider a graph? A report can draw context from other visible reports on that day, adjacent calendar days, and other participants with similar visible profiles. The graph makes those relations explicit and lets each relation contribute a different message. The idea is a task-specific combination of heterogeneous message passing and inductive participant context—not a claim that graph imputation itself is unprecedented.
 
 ![Diagram of feature, daily, and participant nodes with temporal and peer links](figures/mcphases-heterogeneous-graph.png)
 
-*Figure 1. The graph encodes the relationships we want the model to use. Typed visible values send messages to daily nodes; calendar-adjacent days connect only within the same participant and interval; daily nodes pool into participant nodes; and participants exchange messages through similarity links based on visible profiles. A missing calendar day remains a gap.*
+*Figure 1. Three contexts enter the encoder: visible typed values connect to daily nodes; temporal edges join only adjacent calendar days within a participant and interval; and participant nodes exchange messages through similarity links derived from visible profiles. A missing calendar day remains a gap. Masked target values create no input messages.*
 
-## The graph design follows the data's structure
+## Architecture: model the relationships, not the identifiers
 
-The evaluated model represents visible feature values as typed messages to daily observation nodes. A daily node receives those messages and, when available, messages from the preceding and following calendar days. There is no temporal edge across an absent day. Daily states pool into a participant node; participant nodes can aggregate states from up to five participants with similar visible self-report profiles. The peer-updated participant representation then returns to that participant's daily nodes.
+**Graph schema.** The graph has three node roles:
 
-The encoder is shared across participants. There are no learned participant-ID embeddings: participant identifiers are only keys used to group rows, construct graph topology, hold out participants, and calculate participant-equal metrics. During inference, a held-out participant may connect to fit participants, but held-out participants do not connect to one another.
+1. **Feature-value nodes** represent visible values and their feature types.
+2. **Daily nodes** aggregate same-day evidence and send/receive temporal messages.
+3. **Participant nodes** pool daily states, exchange messages with similar participants, and return participant context to their daily states.
 
-The outputs are typed to match the targets. Hormone values are nonnegative continuous measurements; ordered symptom/flow responses are treated as ordinal; flow color is nominal. The ordinal labels use a documented severity ordering, an assumption worth revisiting if the questionnaire semantics suggest otherwise. `phase` is excluded as both input and target. The original implementation uses shared NumPy parameter arrays and explicit gradient updates, so the experiment does **not** depend on PyTorch Geometric. The PyG code below is an educational translation of the graph schema—not the code that produced the reported numbers.
+Message relations are distinct: visible feature-to-day, day-to-participant, participant-to-day, participant-profile peer, and adjacent-calendar-day. The encoder is shared across participants. There are no learned participant-ID embeddings. IDs are used only as local grouping keys to define graph structure, participant-held-out folds, and participant-equal scores.
 
-### A PyG view of the heterogeneous graph
+Peer links are inductive. During fit, the model learns from the fit participants. At query time, a held-out participant can ask for messages from fit participants, but held-out participants never message one another. The similarity profiles are calculated from visible self-reports only; they do not contain masked targets, hormone labels, phase, or participant identifiers.
 
-In PyG, a `HeteroData` object gives each node and relation its own typed store.
-The first snippet is **schema pseudocode, not a runnable cell**: names such as
-`day_features` and `visible_value_edges` stand for tensors that a real data
-pipeline must construct. The runnable synthetic example is in the Colab
-notebook.
+Temporal edges respect the calendar. Rows on day 2 and day 4 are not neighbors if day 3 is absent. Treating them as adjacent would make the model invent continuity where the data contain a gap.
+
+The project implementation uses a compact NumPy encoder with field-specific feature/value embeddings and typed readout heads. Continuous values use a transformed numeric target; ordered responses use ordinal outputs; nominal responses use categorical outputs. Relation-specific transformations carry temporal and participant messages. The companion PyG notebook is a synthetic teaching translation—not the source of the reported clinical-data experiment.
+
+### A runnable PyG sketch: preserve calendar gaps
+
+**Calendar-aware edge example.** This first snippet runs on its own with NumPy, PyTorch, and PyG. It creates a tiny synthetic graph whose observed days are 0, 1, 2, 4, and 5. The temporal relation has edges across one-day intervals only; day 3 remains a gap. No mcPHASES data are used.
 
 ```python
+import numpy as np
+import torch
 from torch_geometric.data import HeteroData
 
-data = HeteroData()
+calendar_days = np.array([0, 1, 2, 4, 5])
+edges = []
+for left in range(len(calendar_days) - 1):
+    if calendar_days[left + 1] - calendar_days[left] == 1:
+        right = left + 1
+        edges.extend([(left, right), (right, left)])
 
-# One node per daily observation, participant, and feature-value slot.
-data["day"].x = day_features
-data["participant"].x = participant_features  # no ID embeddings
-data["feature_value"].x = visible_value_features
+graph = HeteroData()
+graph["day"].x = torch.tensor(calendar_days, dtype=torch.float32).view(-1, 1)
+graph["day", "adjacent_calendar_day", "day"].edge_index = torch.tensor(
+    np.asarray(edges).T, dtype=torch.long
+)
 
-# Only visible values get edges into a day. Hidden values are not inputs.
-data["feature_value", "visible_on", "day"].edge_index = visible_value_edges
-
-# Temporal edges are only for adjacent calendar days in the same interval.
-data["day", "next_calendar_day", "day"].edge_index = adjacent_day_edges
-
-data["day", "belongs_to", "participant"].edge_index = day_participant_edges
-data["participant", "has_day", "day"].edge_index = day_participant_edges.flip(0)
-
-# For held-out queries, peer sources are fit participants only.
-data["participant", "visible_profile_peer", "participant"].edge_index = peer_edges
+# Only visible values have feature-to-day edges.
+graph["feature_value"].x = torch.tensor([[0.2], [1.0], [0.6]])
+graph["feature_value", "visible_on", "day"].edge_index = torch.tensor(
+    [[0, 1, 2], [0, 0, 1]], dtype=torch.long
+)
+assert graph["day", "adjacent_calendar_day", "day"].edge_index.size(1) == 6
 ```
 
-In an implementation, the feature-value nodes carry a field type and the visible value encoding. A masked target node may still be a query for prediction, but its value must be blanked and its input edge omitted. That is the distinction between “the model knows a slot is missing” and “the model accidentally sees the answer.”
+In the full notebook, feature-value nodes also carry feature embeddings; daily nodes belong to participants; and visible-profile peer edges use fit participants as sources. The graph builder includes assertions that changing masked target values cannot alter inputs, profiles, or edges.
 
-### Relation-specific message passing
+### Relation-specific GraphSAGE encoder
 
-The next snippet is an **API sketch, not a complete model**: it illustrates
-PyG's relation-specific aggregation, but requires initialized node tensors and
-a matching `HeteroData` graph before it can run. The actual study's NumPy
-encoder uses relation-specific matrices and explicit backpropagation.
+**Relation-specific encoder.** The following is the runnable synthetic notebook’s encoder class. It expects a `HeteroData` graph with initialized `day`, `participant`, and `feature_value` stores plus a `feature_id` vector. The actual study uses a NumPy implementation, so this is not a snippet for reproducing reported metrics.
 
 ```python
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import HeteroConv, SAGEConv
 
-class HeterogeneousEncoder(nn.Module):
-    def __init__(self, metadata, hidden_dim):
+
+class ToyHeteroImputer(nn.Module):
+    def __init__(self, metadata, num_features, hidden_dim=32, layers=3):
         super().__init__()
-        self.layers = nn.ModuleList([
+        self.day_encoder = nn.Linear(1, hidden_dim)
+        self.participant_encoder = nn.Linear(1, hidden_dim)
+        self.value_encoder = nn.Linear(2, hidden_dim)
+        self.feature_embedding = nn.Embedding(num_features, hidden_dim)
+        self.convs = nn.ModuleList([
             HeteroConv(
                 {
                     edge_type: SAGEConv((-1, -1), hidden_dim)
@@ -96,115 +105,125 @@ class HeterogeneousEncoder(nn.Module):
                 },
                 aggr="sum",
             )
-            for _ in range(2)
+            for _ in range(layers)
         ])
+        self.readout = nn.Linear(hidden_dim, 1)
 
-    def forward(self, x_dict, edge_index_dict):
-        for layer in self.layers:
-            messages = layer(x_dict, edge_index_dict)
+    def forward(self, data):
+        x_dict = {
+            "day": self.day_encoder(data["day"].x),
+            "participant": self.participant_encoder(data["participant"].x),
+            "feature_value": (
+                self.value_encoder(data["feature_value"].x)
+                + self.feature_embedding(data["feature_value"].feature_id)
+            ),
+        }
+        for conv in self.convs:
+            update = conv(x_dict, data.edge_index_dict)
             x_dict = {
-                node_type: F.relu(x + messages.get(node_type, 0))
-                for node_type, x in x_dict.items()
+                kind: F.relu(state + update[kind])
+                for kind, state in x_dict.items()
             }
-        return x_dict
+        return self.readout(x_dict["feature_value"]).squeeze(-1)
 ```
 
-Relation types matter here. A temporal message means “nearby day,” while a participant-peer message means “similar visible profile.” Sharing one untyped edge function would erase that distinction.
+Each `HeteroConv` relation has its own GraphSAGE transformation. A nearby-day message and a similar-participant message therefore need not mean the same thing. Residual updates preserve the node’s current representation while incorporating relation-specific neighborhood context.
 
-### Mask the input before building the graph
+### Hide targets before graph construction
 
-This last snippet is **training-loop pseudocode**: `observed_mask`,
-`sampled_mask`, `rows`, and `target_values` must come from the caller's
-preprocessing pipeline. Self-supervision creates targets from observed cells
-only. If `observed_mask` distinguishes recorded values from true nulls, the
-training mask is sampled from `observed_mask`; the model input uses only the
-visible subset. The scoring mask is the artificially hidden subset.
+**Training-mask example.** This training excerpt is used after the notebook creates `visible`, `train_targets`, `graph`, and the target indices. The graph and preprocessing are built from `visible`; hidden values are consulted only as labels for loss or scoring.
 
 ```python
-import torch
-import torch.nn.functional as F
+model = ToyHeteroImputer(graph.metadata(), NUM_FEATURES)
+optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
 
-artificial_targets = observed_mask & sampled_mask
-visible_mask = observed_mask & ~artificial_targets
+for _ in range(60):
+    optimizer.zero_grad()
+    prediction = model(graph)
+    loss = F.mse_loss(
+        prediction[train_target_ids],
+        target_values[train_target_ids],
+    )
+    loss.backward()
+    optimizer.step()
 
-# Build feature-to-day edges, profiles, and normalization from visible_mask only.
-graph = build_graph(rows, visible_mask, fit_participants=fit_ids)
-prediction = model(graph)
-
-# Loss is evaluated only where an originally observed value was hidden.
-loss = F.mse_loss(
-    prediction[artificial_targets],
-    target_values[artificial_targets],
-)
+model.eval()
+with torch.no_grad():
+    heldout_prediction = model(graph)[query_target_ids]
 ```
 
-The real model uses task-appropriate losses and metrics rather than one MSE for every field. The key invariant is the same: a target selected for scoring must not affect normalization, feature edges, peer profiles, message passing, or training inputs.
+MSE is appropriate here only because the notebook’s toy fields are continuous. The research implementation uses output heads and losses appropriate to continuous, ordinal, and categorical features. A target mask is sampled only from originally observed values; natural nulls are neither changed to zero nor turned into labels.
 
-## Evaluation designed around leakage risks
+## Evaluation: isolate people, targets, and missingness patterns
 
-The outer evaluation uses five folds grouped by participant. Each participant—and all of their intervals—belongs to only one fold. In the training participants, artificial targets are excluded from feature edges, visible participant profiles, and per-epoch normalization. For a held-out participant, peer links point only to fit participants, and the graph is built from visible self-report inputs.
+**Participant-held-out design.** The outer evaluation uses five participant-grouped folds. All intervals for one participant stay in the same fold. Imputation statistics, vocabularies, and graph parameters are fit using training participants. Artificially hidden targets are excluded from the input edges, profile similarities, and normalization. Test-time graph construction uses a held-out participant’s visible self-report values and fit-participant peers only.
 
-We tested three artificial missingness patterns:
+Three missingness patterns test different failure modes:
 
-- **Random cell:** hide individual observed values.
-- **Random day:** hide observed values across selected days.
-- **Contiguous day block:** hide a span of neighboring days to test a harder temporal gap.
+- **Random cell:** independent observed values are hidden.
+- **Random day:** observed values from selected days are hidden together.
+- **Contiguous day block:** a run of nearby days is hidden, removing local temporal clues.
 
-The evaluation compares median/mode fill, within-participant temporal interpolation, temporal and participant-profile neighbor baselines, the full multi-relational GNN, and ablations that remove participant edges, temporal edges, or both. Continuous fields use MAE/RMSE; ordinal and categorical fields use type-appropriate metrics such as ordinal MAE, macro-F1, and balanced accuracy. Metrics are first calculated per participant, then summarized as mean and sample standard deviation across participants.
+We compare training median/mode, within-participant temporal interpolation, temporal-neighbor and participant-profile-neighbor baselines, the full GNN, and three graph ablations: no participant edges, no temporal edges, and feature-only. Continuous outputs use MAE/RMSE; ordered fields use ordinal MAE and classification metrics; nominal fields use macro-F1 and balanced accuracy. We calculate each participant’s metric first, then report mean ± sample standard deviation across participants. That prevents participants with longer logs from dominating.
 
 ![Four-step participant-held-out evaluation protocol](figures/mcphases-validation.png)
 
-*Figure 2. Split participants before fitting. Fit preprocessing and graph parameters on fit participants, infer on visible held-out inputs, and score only masked values that were observed in the source. The separate downstream prediction task uses an inner participant split for architecture selection; the outer held-out participants never select the architecture.*
+*Figure 2. Split people first, then mask observed values. Fit preprocessing and model parameters on training participants; infer from visible held-out inputs; and score only artificially hidden values that were observed in the source. The separate hormone-prediction task selects among fixed configurations inside the training folds.*
 
-The main imputation result was clear across the three mask patterns:
+### Reconstruction result: temporal structure is a tough baseline
 
-| Artificial mask | Temporal interpolation best or tied on | Full GNN uniquely best on | Full GNN tied for best on |
-|---|---:|---:|---:|
-| Random cell | 16 / 17 features | 0 / 17 | 0 / 17 |
-| Random day | 17 / 17 features | 0 / 17 | 0 / 17 |
-| Contiguous day block | 11 / 17 features | 0 / 17 | 3 / 17 |
+**Aggregate reconstruction results.** Across 17 features, within-participant temporal interpolation was best or tied-best on 16/17 features under random-cell masking, 17/17 under random-day masking, and 11/17 under contiguous-day-block masking. The full GNN was uniquely best on zero features in all three settings. Under block masking, it tied for best on three features.
 
-This is not evidence that interpolation is universally right. It says that, on this dataset and these artificial masks, simple temporal structure was already a strong signal. The GNN ablations sometimes changed results feature by feature, but no graph configuration delivered a consistent across-feature advantage. That is exactly why ablations and non-neural baselines belong in a graph project.
+This is not a reason to discard graphs. It is evidence that local temporal information is already strong in this dataset and that added participant context did not consistently justify its complexity. It also shows why the evaluation needs multiple mask designs: block masking removes the nearest temporal clues and changes which methods remain competitive.
 
-## Does better imputation help predict hormones?
+### Ablations: relation value depends on the target
 
-We also tested a downstream question: if we fill missing self-reports with the GNN instead of training-partition median/mode values, does a fixed ridge model better predict device-measured LH or estrogen?
+**Relation ablation.** In the contiguous-block experiment, removing a relation can move error in either direction. For LH, the full GNN’s participant-equal MAE was 3.833 ± 2.379; removing participant edges yielded 3.829 ± 2.394, and removing temporal edges yielded 3.802 ± 2.453. Yet the temporal-neighbor baseline reached 3.659 ± 2.553, and training median/mode reached 3.748 ± 2.525. These are relation-level sensitivity checks—not SHAP-style feature attribution and not evidence that a relation has a causal effect.
 
-The predictor set contains the 14 requested self-report fields plus original missingness indicators. Hormone values and `phase` are stripped from the predictor-side records before imputer fitting and predictor construction. The ridge model is fit on training participants only; both conditions use the same held-out rows where the target hormone is observed. Architecture selection takes place inside each outer training fold using three-fold participant-held-out validation and a fixed five-configuration search. The selection objective is based on LH and estrogen only. PdG is excluded from selection and reported separately as exploratory.
+For estrogen, removing temporal edges reduced the full-GNN MAE from 75.94 ± 60.13 to 75.52 ± 60.95, while temporal interpolation was substantially lower at 70.07 ± 42.49. For exploratory PdG, the full GNN scored 4.008 ± 2.591; the no-temporal ablation was 3.868 ± 2.902 and median/mode was 3.779 ± 3.106. The standard deviations are large relative to many differences, so these are descriptive comparisons, not evidence of stable superiority.
 
-We report MAE and RMSE on the original device-measured scale. The table shows participant-equal mean ± sample standard deviation. These are descriptive comparisons, not evidence of statistical significance.
+![Contiguous-block hormone reconstruction ablation comparison](figures/mcphases-ablation-comparison.png)
 
-| Target | Observed held-out values | Median/mode MAE | GNN-imputed MAE | Median/mode RMSE | GNN-imputed RMSE |
-|---|---:|---:|---:|---:|---:|
-| Estrogen | 5,338 | 70.72 ± 40.96 | 70.72 ± 40.80 | 100.34 ± 54.94 | 100.25 ± 54.78 |
-| LH | 5,339 | 3.392 ± 1.387 | 3.388 ± 1.401 | 6.768 ± 3.246 | 6.768 ± 3.255 |
-| PdG* | 1,864 | 4.761 ± 1.974 | 4.786 ± 1.968 | 7.259 ± 2.814 | 7.269 ± 2.801 |
+*Figure 3. Participant-equal MAE ± SD for hormone fields under contiguous-day-block masking. Each column has its own color ranking because hormone scales differ; lower MAE is better. The graph ablations change results, but no single graph configuration dominates the simple baselines. PdG is exploratory.*
 
-*PdG is exploratory: it was present on only 32.9% of daily rows and for 20 of the 42 participants. The same held-out target rows were scored in both conditions.*
+For the distinct downstream hormone-prediction experiment, nested inner-CV selected the full graph in one of five outer folds, the feature-only graph in two, and the graph without participant edges in two. That variation is a useful diagnostic: participant message passing was not consistently selected, even when the goal changed from reconstructing a field to predicting a separate device reading.
+
+## Does GNN-imputed self-report help predict hormone values?
+
+**Matched-row hormone prediction.** The predictor contains the 14 requested self-report fields—flow volume/color, appetite, exercise level, headaches, cramps, sore breasts, fatigue, sleep issue, mood swing, stress, food cravings, indigestion, and bloating—plus original missingness indicators. Hormone columns and `phase` are stripped before imputer fitting and predictor construction. No participant ID enters the model.
+
+The supervised ridge model and preprocessing are the same in both conditions. Fills and GNN parameters are learned on training-participant self-reports only; held-out participants contribute visible self-reports for inductive inference. Each condition is scored on exactly the same held-out rows where its target hormone was observed. Architecture selection takes place inside each outer training fold using three-fold participant-held-out validation over five fixed graph configurations. The selection objective uses LH and estrogen only; PdG cannot influence selection.
+
+Here are the participant-equal mean ± SD errors on the original device-measured scale:
+
+- **Estrogen:** on the same 5,338 held-out values, median/mode fill gave MAE 70.72 ± 40.96 and RMSE 100.34 ± 54.94. GNN-imputed self-reports gave MAE 70.72 ± 40.80 and RMSE 100.25 ± 54.78.
+- **LH:** on the same 5,339 held-out values, median/mode fill gave MAE 3.392 ± 1.387 and RMSE 6.768 ± 3.246. GNN imputation gave MAE 3.388 ± 1.401 and RMSE 6.768 ± 3.255.
+- **PdG, exploratory:** on the same 1,864 held-out values, median/mode fill gave MAE 4.761 ± 1.974 and RMSE 7.259 ± 2.814. GNN imputation gave MAE 4.786 ± 1.968 and RMSE 7.269 ± 2.801. PdG appeared on 32.9% of daily rows and for 20 of the 42 participants.
+
+These are device-measured values, not independently lab-validated hormone concentrations. The very small LH and estrogen differences do not establish a useful gain, and PdG’s lower coverage makes its result especially uncertain.
 
 ![Percent change in participant-equal MAE from median/mode fill](figures/mcphases-hormone-mae-change.png)
 
-*Figure 3. Relative MAE change after GNN imputation is close to zero for estrogen and LH and slightly positive for PdG. The small differences do not demonstrate a useful gain; the PdG estimate is especially uncertain because fewer participants contribute observed targets.*
+*Figure 4. Relative mean participant-equal MAE change after GNN imputation. Values close to zero for estrogen and LH indicate negligible changes; PdG is slightly worse and exploratory. This is a descriptive visualization, not a significance test.*
 
-The outcome is not “the graph works.” It is: **this experiment did not find a meaningful downstream benefit from the GNN imputation**. If the goal is accurate prediction rather than methodological exploration, a simpler fill strategy is currently the more defensible choice.
+## What we learned—and what we did not
 
-## What the experiment can and cannot tell us
+**Interpretation and limits.** The study’s contribution is the implemented evaluation discipline: typed feature handling; visible-only graph construction; participant-held-out inference; explicit calendar gaps; multiple missingness patterns; relation ablations; and a matched-row downstream comparison. The model is not a clinical mechanism, and peer similarity is not evidence that two participants are biologically related.
 
-Several limits are important:
+Important limitations remain:
 
-- **Only 42 participants** are available for participant-held-out evaluation. Thousands of rows do not turn into thousands of independent people.
-- **Artificial masking is not natural missingness.** A model that reconstructs hidden observed cells may still perform poorly on values people chose not to report.
-- **Target coverage varies.** PdG appears in fewer than half of participants; estimates for it should be read cautiously.
-- **Device measurements are not lab validation.** LH, estrogen, and PdG here are wearable/device-measured labels, not independently verified ground truth.
-- **The graph is a research representation, not a clinical mechanism.** Similarity links summarize visible self-report profiles; they should not be interpreted as biological relationships.
-- **No pregnancy labels are used or evaluated.** The project deliberately stays within imputation and a limited device-measured hormone prediction experiment.
-- **The architecture is not a claim of novelty by itself.** The contribution is a careful, task-specific graph design, explicit leakage controls, participant-held-out testing, multiple missingness patterns, and honest comparison with simple baselines.
+- **Small independent sample:** there are 42 participants, not 5,659 independent people.
+- **Artificial versus natural missingness:** masked-observed reconstruction cannot tell us how well values that were never reported can be recovered.
+- **Uneven coverage:** PdG is observed for 20 participants, so its evaluation is exploratory.
+- **Device target validity:** the measured hormone values are not lab-confirmed ground truth.
+- **No pregnancy outcomes:** no pregnancy labels were used or predicted.
+- **No established graph advantage:** the current results support simple baselines as the more defensible choice when prediction performance is the objective.
 
-The dataset is credentialed. We did not place the archive, row samples, participant IDs, per-participant predictions, or per-participant metrics in the repository. The companion Colab uses synthetic data only. Do not upload the restricted archive to a hosted notebook; run the actual analysis locally in an authorized environment.
+The outcome is not “the graph works.” It is: **this study did not demonstrate that graph imputation improves reconstruction or downstream hormone prediction over simpler alternatives.** For longitudinal health data, a trustworthy negative result is more useful than a complex model with a leaky or mismatched score.
 
-## Reproduce the local experiment
+## Reproduce safely
 
-With authorized local access to the PhysioNet archive, the imputation report can be regenerated with:
+**Local reproduction.** The actual credentialed archive is processed locally. With authorized access, the project’s aggregate imputation report can be regenerated with:
 
 ```bash
 python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
@@ -212,7 +231,7 @@ python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
   --embedding-dim 24
 ```
 
-The downstream hormone experiment, including exploratory PdG, can be run with:
+The separate hormone-prediction comparison, including exploratory PdG, uses:
 
 ```bash
 python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
@@ -220,25 +239,13 @@ python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
   --folds 5 --seed 41 --gnn-epochs 35
 ```
 
-The outputs are aggregate summaries. Keep the ZIP and any local inventory outputs outside Git. The source implementation requires NumPy; it does not install or require PyG.
+Both commands emit aggregate summaries. Keep the ZIP, inventories, logs, and per-participant outputs outside Git. The source experiment uses NumPy; it does not require PyG.
 
-### A synthetic-only PyG notebook
-
-The companion [Google Colab notebook](mcphases_graph_imputation_colab.ipynb)
-demonstrates the heterogeneous graph schema and masked reconstruction with
-generated toy values. It includes no mcPHASES rows or participant information
-and is not the notebook that produced the reported results. PyG is installed
-inside the notebook; the real credentialed archive is not used there. After
-the repository branch is published, it can also be opened in Colab from
-[`reports/mcphases_graph_imputation_colab.ipynb`](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/juliaisaac-mcphases-data-inventory/reports/mcphases_graph_imputation_colab.ipynb).
-
-## Takeaway
-
-Graph neural networks make it natural to combine typed measurements, local temporal structure, and similarity-based participant context. But that flexibility is not automatically an advantage. Here, careful split design and masking made the comparison meaningful—and the simple temporal baseline won often. The most useful outcome is a bounded conclusion: in this 42-participant study, the GNN did not establish better imputation or hormone prediction than simpler fills.
-
-For health data, a trustworthy negative result is better than an impressive-looking metric with leakage.
+The [synthetic-only Colab notebook](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/juliaisaac-mcphases-data-inventory/reports/mcphases_graph_imputation_colab.ipynb) demonstrates the PyG graph, missing-calendar-day edge checks, hidden-target leakage assertions, a matched train-only baseline, and participant/temporal edge ablations. It creates toy values in memory and never reads the restricted archive. A successful synthetic notebook run is a code demonstration, not an mcPHASES result.
 
 ## References
+
+**References.**
 
 1. Lin, G., Li, J. Y., Kalani, K., Truong, K., & Mariakakis, A. (2026). *mcPHASES: A Dataset of Physiological, Hormonal, and Self-reported Events and Symptoms for Menstrual Health Tracking with Wearables* (version 1.0.1). PhysioNet. [doi:10.13026/ccxq-br61](https://doi.org/10.13026/ccxq-br61).
 2. Lin, G., Li, J. Y., Kalani, K., Truong, K., et al. (2026). A longitudinal dataset of physiological, hormonal, metabolic, and self-reported menstrual health data. *Scientific Data, 13*, 411. [doi:10.1038/s41597-026-06805-3](https://www.nature.com/articles/s41597-026-06805-3).
