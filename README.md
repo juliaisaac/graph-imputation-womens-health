@@ -128,6 +128,76 @@ still reports imputation results and sets `pregnancy_prediction.status` to
 a different classifier. Use `--skip-downstream` for imputation-only runs.
 
 
+## Time-aware residual graph imputation (mcPHASES)
+
+`temporal_graph_imputer.py` and `temporal_graph_experiments.py` replace the
+NumPy `HeterogeneousGraphImputer` from the
+`juliaisaac-mcphases-data-inventory` branch. They reuse that branch's loader,
+masks, folds and baselines (`mcphases_imputation.py` and
+`mcphases_inventory.py`). The earlier model lost to simple interpolation, for
+reasons that are design problems rather than evidence against graph methods:
+
+- It was trained only on random-cell masks but evaluated on whole-day and
+  block masks.
+- Its temporal edges reached only the adjacent day.
+- Ordered responses were decoded by arg-max.
+- Participants were aligned by study day rather than by cycle.
+
+The new model:
+
+| Component | What it does |
+|---|---|
+| Day nodes with an interpolation prior | Each day sees the within-participant interpolation estimate and the distance to the nearest visible value on each side. Heads predict a **correction**, initialised to zero, so an untrained model *is* interpolation. |
+| Prior selection | With the interpolation prior, the model can stay anchored to interpolation across long gaps. By default (`use_interpolation="auto"`) each fit trains a candidate with and without the prior, on the same inner split and mask sequence, and keeps the lower inner-validation loss. The choice per fold is printed in the report. |
+| Temporal attention | Links every observed day within ±7 days of the same participant/interval, with signed-gap edge features. Two layers, so information crosses masked blocks. |
+| Cycle prototypes | Menses onsets are estimated from visible flow (rank >= Light after >= 10 days without bleeding). Days link to population nodes for "days since onset" and "days until next onset", averaged over reference (fit) participants only. |
+| Day–feature bipartite edges | GRAPE-style: each visible value is an edge to a typed feature node. Feature nodes aggregate reference rows only. |
+| Typed heads | Continuous: log1p z-score with Huber loss. Ordinal: cumulative logits, decoded as the predictive median. Flow colour: softmax over the interpolated class plus a correction. |
+| Training | Each Adam step treats ~30% of training participants as masked queries (random-cell, random-day or contiguous-block masks at 10–40%) and the rest as fully visible references, which is the inference setting. Early stopping uses inner held-out training participants. |
+
+Hidden values never enter inputs, edges, interpolation, cycle estimates or
+prototypes, and held-out participants never influence each other. Both
+properties are checked in `tests/test_temporal_graph_imputer.py`.
+
+Setup (CPU is enough):
+
+```sh
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements-temporal-graph.txt   # Windows
+```
+
+Run against the local credentialed archive. Output is aggregate-only Markdown;
+`--format json` is also available.
+
+```sh
+python temporal_graph_experiments.py --archive /path/to/mcphases.zip --experiment imputation
+python temporal_graph_experiments.py --archive /path/to/mcphases.zip --experiment surge
+```
+
+Add `--synthetic` instead of `--archive` for a pipeline check on
+cycle-structured synthetic data. `--no-branch-gnn` skips the slow NumPy
+baseline.
+
+**Experiment 1: masked reconstruction.** This uses the same outer folds and
+masks as `mcphases_imputation.run_cross_validation`. It compares median/mode,
+within-participant interpolation, the previous NumPy GNN, the new model and
+three ablations: no cycle prototypes, no temporal edges, and no interpolation
+prior. The full model and the first two ablations select the prior
+automatically; the last forces it off. Each method is compared with interpolation
+per participant, reported as a paired improvement with a participant bootstrap 95% 
+CI and a sign-flip permutation p-value.
+
+**Experiment 2: LH-surge-day detection.** The label is device LH >= 2.5x the
+participant/interval median LH, on days with LH observed. A bidirectional LSTM
+(3 seeds averaged) sees only the 14 self-report fields, the original
+missingness flags and day gaps. The imputer for this task is fit without
+hormones. Inputs are filled by median/mode, interpolation or the graph imputer.
+Results are reported overall, for days whose self-reports were naturally all
+missing, and after an extra contiguous 20% self-report block is hidden in
+held-out participants. The AUROC difference versus median/mode fill comes with
+a participant bootstrap CI. The task is retrospective (uses both past and
+future days).
+
 ## Citation
 
 If you use this work, please cite:
