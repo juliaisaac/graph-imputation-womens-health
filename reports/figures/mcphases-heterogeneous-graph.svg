@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="500" viewBox="0 0 1040 500" role="img" aria-labelledby="title desc">
+  <title id="title">A heterogeneous graph for daily self-report reconstruction</title>
+  <desc id="desc">Typed feature-value nodes send visible values to daily nodes. Adjacent calendar days connect within a participant interval. Daily nodes connect to participant nodes, and participant nodes exchange messages with peers selected using visible self-report profiles.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#526175"/>
+    </marker>
+    <style>
+      .title { font: 700 24px sans-serif; fill: #162235; }
+      .label { font: 600 16px sans-serif; fill: #162235; }
+      .small { font: 14px sans-serif; fill: #334155; }
+      .tiny { font: 12px sans-serif; fill: #475569; }
+      .edge { stroke: #526175; stroke-width: 2.5; fill: none; marker-end: url(#arrow); }
+      .temporal { stroke: #1677a5; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+      .peer { stroke: #8154a2; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1040" height="500" rx="18" fill="#f8fafc"/>
+  <text x="34" y="46" class="title">Messages travel across three kinds of context</text>
+  <text x="34" y="74" class="small">Only visible reports create value messages; participant identity is graph structure, never a learned feature.</text>
+
+  <rect x="34" y="120" width="232" height="262" rx="16" fill="#fff" stroke="#cbd5e1"/>
+  <text x="54" y="151" class="label">Typed feature values</text>
+  <circle cx="87" cy="210" r="25" fill="#f5c46b" stroke="#a16b11" stroke-width="2"/>
+  <text x="124" y="216" class="small">ordinal: cramps = 2</text>
+  <circle cx="87" cy="275" r="25" fill="#91d3b3" stroke="#25805a" stroke-width="2"/>
+  <text x="124" y="281" class="small">continuous: LH value</text>
+  <circle cx="87" cy="340" r="25" fill="#b9a2df" stroke="#674a9b" stroke-width="2"/>
+  <text x="124" y="346" class="small">nominal: flow color</text>
+
+  <rect x="340" y="120" width="362" height="262" rx="16" fill="#fff" stroke="#cbd5e1"/>
+  <text x="360" y="151" class="label">Daily observation nodes</text>
+  <circle cx="410" cy="250" r="38" fill="#8ecae6" stroke="#1677a5" stroke-width="2"/>
+  <circle cx="520" cy="250" r="38" fill="#8ecae6" stroke="#1677a5" stroke-width="2"/>
+  <circle cx="630" cy="250" r="38" fill="#8ecae6" stroke="#1677a5" stroke-width="2"/>
+  <text x="392" y="255" class="small">day d</text>
+  <text x="495" y="255" class="small">day d+1</text>
+  <text x="612" y="255" class="small">day d+2</text>
+  <path d="M450 250 L476 250" class="temporal"/>
+  <path d="M560 250 L586 250" class="temporal"/>
+  <text x="395" y="318" class="tiny">Temporal links exist only for adjacent calendar days.</text>
+  <text x="395" y="340" class="tiny">An absent day creates a gap, not a shortcut edge.</text>
+
+  <rect x="774" y="120" width="232" height="262" rx="16" fill="#fff" stroke="#cbd5e1"/>
+  <text x="795" y="151" class="label">Participant nodes</text>
+  <circle cx="850" cy="240" r="38" fill="#f0a6a6" stroke="#a84a4a" stroke-width="2"/>
+  <circle cx="930" cy="318" r="38" fill="#f0a6a6" stroke="#a84a4a" stroke-width="2"/>
+  <text x="837" y="245" class="small">P₁</text>
+  <text x="917" y="323" class="small">P₂</text>
+  <path d="M878 266 L902 290" class="peer"/>
+  <text x="793" y="365" class="tiny">Peer links use visible profile similarity;</text>
+  <text x="793" y="382" class="tiny">held-out participants query fit peers only.</text>
+
+  <path d="M266 224 C292 224 307 224 365 240" class="edge"/>
+  <path d="M266 275 C300 275 320 260 366 251" class="edge"/>
+  <path d="M266 340 C305 340 333 284 378 266" class="edge"/>
+  <path d="M448 282 C493 330 565 330 615 282" class="edge"/>
+  <path d="M450 274 C560 410 760 395 828 275" class="edge"/>
+  <path d="M560 275 C660 355 766 357 822 259" class="edge"/>
+  <text x="278" y="211" class="tiny">visible values</text>
+  <text x="680" y="415" class="tiny">daily states pool to their participant; participant context returns to days</text>
+  <rect x="34" y="430" width="972" height="42" rx="10" fill="#eaf2f8"/>
+  <text x="54" y="457" class="small">Leakage rule: masked target values are absent from inputs, edges, peer profiles, and normalization; only their labels contribute to training loss.</text>
+</svg>

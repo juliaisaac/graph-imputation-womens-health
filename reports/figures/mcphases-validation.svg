@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="390" viewBox="0 0 1040 390" role="img" aria-labelledby="title desc">
+  <title id="title">Leakage-safe participant-held-out evaluation</title>
+  <desc id="desc">The protocol splits whole participants into five outer folds, fits preprocessing and graph models on four folds, hides observed values for reconstruction, and scores only hidden observed test values. An inner participant split selects architecture only for the separate hormone prediction experiment.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L0,6 L9,3 z" fill="#526175"/>
+    </marker>
+    <style>
+      .title { font: 700 24px sans-serif; fill: #162235; }
+      .head { font: 700 17px sans-serif; fill: #162235; }
+      .body { font: 14px sans-serif; fill: #334155; }
+      .note { font: 13px sans-serif; fill: #475569; }
+      .arrow { stroke: #526175; stroke-width: 3; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="1040" height="390" rx="18" fill="#f8fafc"/>
+  <text x="32" y="45" class="title">Split people first. Hide values second. Score only what was observed.</text>
+
+  <rect x="34" y="92" width="205" height="174" rx="14" fill="#e8f1fb" stroke="#7399c6" stroke-width="2"/>
+  <text x="54" y="125" class="head">1 · Outer split</text>
+  <text x="54" y="157" class="body">Five participant folds</text>
+  <text x="54" y="182" class="body">4 fit · 1 held out</text>
+  <text x="54" y="220" class="note">No person crosses the split.</text>
+
+  <path d="M239 178 L285 178" class="arrow"/>
+  <rect x="287" y="92" width="220" height="174" rx="14" fill="#e9f5ee" stroke="#6baf85" stroke-width="2"/>
+  <text x="307" y="125" class="head">2 · Training fit</text>
+  <text x="307" y="157" class="body">Fit fills and vocabularies</text>
+  <text x="307" y="182" class="body">Build graph from visible data</text>
+  <text x="307" y="207" class="body">Hide observed cells for loss</text>
+  <text x="307" y="239" class="note">Never treat null as zero.</text>
+
+  <path d="M507 178 L553 178" class="arrow"/>
+  <rect x="555" y="92" width="220" height="174" rx="14" fill="#fff3df" stroke="#d7a344" stroke-width="2"/>
+  <text x="575" y="125" class="head">3 · Held-out inference</text>
+  <text x="575" y="157" class="body">Visible query values only</text>
+  <text x="575" y="182" class="body">Peers come from fit participants</text>
+  <text x="575" y="207" class="body">No target labels / phase input</text>
+  <text x="575" y="239" class="note">No held-out-to-held-out links.</text>
+
+  <path d="M775 178 L821 178" class="arrow"/>
+  <rect x="823" y="92" width="183" height="174" rx="14" fill="#f6eafa" stroke="#a778bb" stroke-width="2"/>
+  <text x="843" y="125" class="head">4 · Score</text>
+  <text x="843" y="157" class="body">Masked observed targets</text>
+  <text x="843" y="182" class="body">Participant-level metrics</text>
+  <text x="843" y="220" class="note">Aggregate only.</text>
+
+  <rect x="34" y="296" width="972" height="58" rx="12" fill="#edf0f4"/>
+  <text x="54" y="321" class="body">For downstream hormone prediction only: a 3-fold inner participant split selects among five fixed graph configurations.</text>
+  <text x="54" y="343" class="note">The outer test set never tunes the model; LH and estrogen—not PdG—define the inner selection score.</text>
+</svg>
