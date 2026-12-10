@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="410" viewBox="0 0 900 410" role="img" aria-labelledby="title desc">
+  <title id="title">Percent change in participant-equal MAE after GNN imputation</title>
+  <desc id="desc">Relative to median/mode-filled self-reports, GNN imputation changes mean participant-equal MAE by approximately zero percent for estrogen, reduces it by 0.11 percent for LH, and increases it by 0.52 percent for PdG. No practically meaningful gain is demonstrated.</desc>
+  <style>
+    .title { font: 700 23px sans-serif; fill: #162235; }
+    .axis { font: 14px sans-serif; fill: #334155; }
+    .label { font: 700 15px sans-serif; fill: #162235; }
+    .small { font: 13px sans-serif; fill: #475569; }
+  </style>
+  <rect width="900" height="410" rx="18" fill="#ffffff"/>
+  <text x="38" y="42" class="title">GNN imputation barely changed downstream MAE</text>
+  <text x="38" y="68" class="small">Percent change vs median/mode fill; negative is lower error. Means are descriptive, not a significance test.</text>
+  <text x="180" y="107" class="axis">Lower MAE</text>
+  <text x="680" y="107" class="axis">Higher MAE</text>
+  <line x1="430" y1="120" x2="430" y2="330" stroke="#64748b" stroke-width="2"/>
+  <line x1="180" y1="330" x2="680" y2="330" stroke="#94a3b8" stroke-width="1.5"/>
+  <line x1="180" y1="325" x2="180" y2="335" stroke="#64748b"/>
+  <line x1="305" y1="325" x2="305" y2="335" stroke="#64748b"/>
+  <line x1="430" y1="325" x2="430" y2="335" stroke="#64748b"/>
+  <line x1="555" y1="325" x2="555" y2="335" stroke="#64748b"/>
+  <line x1="680" y1="325" x2="680" y2="335" stroke="#64748b"/>
+  <text x="168" y="357" class="axis">−1%</text>
+  <text x="294" y="357" class="axis">−0.5%</text>
+  <text x="423" y="357" class="axis">0%</text>
+  <text x="546" y="357" class="axis">+0.5%</text>
+  <text x="667" y="357" class="axis">+1%</text>
+  <text x="55" y="164" class="label">Estrogen</text>
+  <text x="55" y="224" class="label">LH</text>
+  <text x="55" y="284" class="label">PdG*</text>
+  <rect x="429" y="139" width="2" height="24" rx="4" fill="#2878b5"/>
+  <rect x="402" y="199" width="28" height="24" rx="4" fill="#2878b5"/>
+  <rect x="431" y="259" width="131" height="24" rx="4" fill="#c56b4a"/>
+  <text x="442" y="157" class="small">+0.004%</text>
+  <text x="348" y="217" class="small">−0.111%</text>
+  <text x="572" y="277" class="small">+0.523%</text>
+  <text x="38" y="390" class="small">*PdG is exploratory: observed on 32.9% of daily rows, across 20 of 42 participants.</text>
+</svg>

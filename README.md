@@ -76,6 +76,215 @@ only a pipeline sanity check and do **not** establish imputation or pregnancy
 prediction performance on mcPHASES. The current workflow generates synthetic
 cycles in memory and does not download or require mcPHASES.
 
+### Local mcPHASES inventory and imputation scope
+
+The local-only inventory utility streams CSV members directly from the
+credentialed ZIP, without extracting or writing dataset contents:
+
+```sh
+python3 mcphases_inventory.py /path/to/mcphases.zip
+```
+
+Its JSON output contains schemas, inferred scalar types, row/null/zero counts,
+participant and interval totals, day-key coverage, repeated participant-day
+rows, and pairwise participant-interval-day overlap. It never outputs row
+samples or participant identifiers. Keep the output local; do not commit or
+share the dataset or derived inventory. The scanner temporarily holds
+participant/day keys in memory to calculate overlap and discards them at exit.
+Repeated day-key rows are counted, not deduplicated; they are expected for
+high-frequency and session-level tables. Sleep coverage is grouped by
+`sleep_start_day_in_study`.
+
+Daily coverage is calculated separately for each participant and study
+interval. It reports the observed day range and internal missing-day runs
+between the first and last observed day, along with aggregate coverage counts,
+percentages, and ranges. A missing day is a day with no row; a present row with
+all measurement fields null is counted separately. Explicit zero values remain
+observed values. These spans cannot establish leading/trailing omissions or
+days outside a participant's actual monitoring window because the exports do
+not define a complete expected-day calendar.
+The imputation workflow treats explicit nulls as unknown/unobserved, not zero;
+the export does not establish whether an individual null means nonresponse or
+not applicable.
+
+For `hormones_and_selfreport.csv`, inventory measurement-coverage counts exclude
+the derived `phase` field, consistent with the imputation analysis.
+
+On the supplied archive, the inventory found 23 CSVs, 42 participants in the
+daily self-report table, and 5,659 hormone/self-report day keys across 62
+participant-interval groups. There were 40 absent days inside the observed
+spans (40/5,699 day slots; 99.3% coverage), with internal gaps in 7 groups.
+Another 197 present rows had every imputation feature null even though the
+derived `phase` field was populated. This is why row presence and feature
+availability are counted separately. PDG was null in 67.1% of daily rows; LH
+and estrogen were null in about 5.7%; most self-report fields were null in
+about 41–44%. Three explicit zero values were observed for each of LH and
+estrogen.
+
+Representative internal missing-day rates within observed spans were 82/5,616
+for steps (1.5%), 85/5,528 for heart rate (1.5%), 463/5,589 for sleep (8.3%;
+grouped by sleep-start day), and 354/5,492 for wrist temperature (6.5%).
+High-rate tables contain repeated records per participant-day (including 63.1
+million heart-rate rows), so these day-key coverage figures are not row counts
+or a deduplication claim. The ZIP was scanned in place; none of its contents
+were added to this repository.
+All 210 pairings among the 21 daily-keyed tables had some shared
+participant/interval/day coverage; hormones/self-report and resting heart rate
+shared all 5,659 self-report day keys, while steps and distance shared 5,534.
+
+The existing synthetic binary autoencoder is not reused for these mixed
+measurements. The mcPHASES implementation below is an imputation-only
+participant-held-out reconstruction experiment. It reads only
+`hormones_and_selfreport.csv`, which already has one row per
+participant/interval/day in this archive; repeated high-rate wearable records
+are inventoried but not collapsed into arbitrary daily aggregates.
+
+Run the evaluation against the local credentialed archive:
+
+```sh
+python3 mcphases_imputation.py /path/to/mcphases.zip \
+  --folds 5 --seed 41 --mask-rate 0.2 --gnn-epochs 35 \
+  --embedding-dim 24
+```
+
+The command prints aggregate-only Markdown by default. `--format json` provides
+the same aggregate summary as JSON. It never writes per-participant predictions,
+identifiers, or dataset rows. Do not redirect output into the repository unless
+it is the reviewed, aggregate-only project report. Keep the ZIP and any local
+inventory output outside Git.
+
+The current model is an inductive, multi-relational GNN, not the earlier
+prototype that pooled only feature messages inside each day. It has typed
+feature nodes and daily observation nodes; each visible value creates a
+feature-to-day message. Consecutive calendar-day nodes are connected within a
+participant × study interval, with no edge across a missing day. Daily nodes
+pool into a participant node, which aggregates messages from up to five
+participant peers selected by visible aggregate feature-profile similarity
+(ties at the cutoff are included). A shared encoder and typed output heads are
+used; participant IDs are graph keys only,
+not learned embeddings or predictive features. Hormones are nonnegative
+continuous values transformed with `log1p`; ordered self-report values use
+ordinal ranks; flow color is nominal categorical. `phase` is excluded as both
+input and target. Continuous heads use MSE, and ordinal/categorical heads use
+cross-entropy.
+
+Outer folds hold out whole participants, including all their study intervals.
+During training, masked-observed self-supervision excludes artificial targets
+from feature edges, participant profiles, and per-epoch normalization. Each
+daily node receives a temporal-neighbor aggregate and its peer-updated
+participant representation before feature-specific prediction heads. At
+inference, each held-out participant can link only to fit participants, never
+to other held-out participants; similarities use visible query data and
+fit-participant profiles only, with no participant ID embeddings, labels, or
+`phase`. The same folds and masks compare the full graph with ablations
+removing participant edges, temporal edges, or both graph relations. In
+held-out participants, random-cell masking hides 20% of observed cells,
+random-day masking hides 20% of observed days, and block masking hides a
+contiguous span covering 20% of each participant/interval's observed day
+range. Only artificially masked values that were originally observed are
+scored; true nulls and absent days are neither converted to zero nor treated as
+targets. Continuous metrics are MAE/RMSE, ordinal metrics are rank
+MAE/macro-F1/balanced accuracy, and nominal metrics are macro-F1/balanced
+accuracy. Metrics are first calculated within participant, then summarized by
+participant mean and sample standard deviation; folds do not receive equal
+weight if they contain different participant counts.
+
+Documented ordered response labels are mapped using the questionnaire's
+severity ordering; rare numeric symptom responses are interpreted on the same
+0–5 scale. This is an explicit assumption, and the archive does not provide
+complete expected monitoring windows. Scores on masked observed values test
+reconstruction under artificial missingness, not naturally unreported values
+or clinical utility. There are only 42 participants, sparse PDG observations,
+and no documented pregnancy outcome labels. The supplied `phase` field is not
+used as a target or predictor.
+
+The completed 5-fold run on the supplied archive contained 42 participants and
+5,659 daily rows. Its aggregate metrics compare temporal interpolation and
+other simple baselines to the multi-relational GNN and its graph ablations under
+random-cell, random-day, and contiguous-block masks. By the per-feature primary
+metric (MAE, ordinal MAE, or macro-F1), within-participant temporal interpolation
+led 16/17 features under random-cell masking, 17/17 under random-day masking,
+and 11/17 under contiguous-block masking. The full GNN did not lead any feature
+uniquely; it tied for best on three block-mask features and none of the random
+mask features. Individual edge ablations sometimes improved on the feature-only
+GNN, but there was no consistent overall gain over simple methods. These are
+artificial-mask reconstruction results, not evidence that naturally missing
+values can be recovered. See the aggregate-only report at
+[`reports/mcphases-imputation-results.md`](reports/mcphases-imputation-results.md)
+for per-feature results and variability.
+Regenerate that report locally with:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" \
+  --folds 5 --seed 41 --mask-rate 0.2 --gnn-epochs 35 \
+  --embedding-dim 24 > reports/mcphases-imputation-results.md
+```
+
+### Downstream hormone prediction from self-reports
+
+This separate experiment asks whether GNN-imputed self-reported fields improve
+prediction of device-measured LH and estrogen. PdG can be added as an explicitly
+exploratory target because it has substantially lower daily coverage. This is
+not hormone imputation: targets are supervised labels, and wearable-derived
+measurements are not independently lab-validated.
+
+Run locally with the same archive and outer split seed:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
+  --include-pdg-exploratory --folds 5 --seed 41 --gnn-epochs 35
+```
+
+The GNN architecture is selected inside each outer training fold by three-fold
+participant-held-out validation. The small, predeclared search compares 12 vs
+24-dimensional embeddings and full, no-participant-edge, no-temporal-edge, and
+feature-only message passing (five configurations total). Selection minimizes
+the mean of LH and estrogen inner-validation participant-equal MAE ratios
+(GNN-imputed versus median/mode-filled inputs). The outer test participants do
+not influence architecture choice. Ridge alpha and all regression settings
+remain fixed; no broad hyperparameter search is performed.
+
+Regenerate the checked-in aggregate-only report with:
+
+```sh
+python3 mcphases_imputation.py "$MCPHASES_ZIP" --hormone-prediction \
+  --include-pdg-exploratory --folds 5 --seed 41 --gnn-epochs 35 \
+  > reports/mcphases-hormone-prediction-results.md
+```
+
+Predictors are exactly the 14 self-report fields (flow volume/color, appetite,
+exercise level, and the 10 symptom fields) plus original missingness
+indicators. LH, estrogen, PdG, and `phase` are stripped from the predictor-side
+records before fitting the GNN; participant identifiers are used only for
+participant grouping and graph topology, never as predictor values or learned
+embeddings. Whole participants are held out. GNN fitting, fill statistics,
+category vocabularies, feature scaling, and supervised ridge regression use
+training participants only. The comparison uses the same fixed ridge model and
+the exact same held-out rows with observed target values in both conditions:
+training-partition median/mode fills plus indicators versus GNN fills for
+originally missing self-reports plus the same original indicators. GNN imputed
+values replace null inputs only. Ridge fits `log1p`-transformed targets, then
+predictions are inverse transformed and scored on the original hormone scale.
+There is no target-row filtering by condition, complete-case selection,
+or participant model feature. The architecture selection described above uses
+inner training-participant folds; no outer held-out target labels participate
+in tuning.
+
+The tuned supplied-archive evaluation compares the selected architecture from
+each outer fold to median/mode fill. PdG does not influence architecture
+selection, which remains based on LH and estrogen, and its result is exploratory
+because it is observed in only 1,864 of 5,659 daily rows (32.9%) and for 20 of
+42 participants (47.6%). For PdG, participant-equal MAE was 4.761 ± 1.974 with
+median/mode fill and 4.786 ± 1.968 with GNN imputation; RMSE was 7.259 ± 2.814
+and 7.269 ± 2.801, respectively. These results show no improvement, and the
+limited participant coverage makes this exploratory estimate especially
+uncertain. See
+[`reports/mcphases-hormone-prediction-results.md`](reports/mcphases-hormone-prediction-results.md)
+for selected architecture counts, target coverage, and aggregate metrics. This
+small, 42-participant study does not establish a useful or reliable improvement,
+clinical prediction, causal association, lab validity, or recovery of naturally
+missing inputs.
+
 ### Example multi-seed report
 
 The following report was produced with 600 synthetic patients per run, 30%
