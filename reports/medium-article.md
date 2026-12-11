@@ -2,7 +2,7 @@
 
 ### A participant-held-out comparison of a time-aware residual graph imputer, the original multi-relational GNN, and simple baselines
 
-**By @juliai**
+**By Julia Isaac, Zoe Brickley, and Ashley Vincent as part of the Stanford CS224W course project.**
 
 > **Scope and data note:** This is a research prototype, not a medical tool. mcPHASES is a credentialed PhysioNet dataset. The archive, row-level derivatives, and participant-level outputs remain on an authorized local machine; they are not included here or in the synthetic Colab notebook. The reported hormone measurements are device-recorded, not independently lab-validated.
 
