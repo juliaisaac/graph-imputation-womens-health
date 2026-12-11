@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
+  <title id="title">Feature-level imputation wins across three participant-held-out seeds</title>
+  <desc id="desc">Stacked bars show primary-metric wins across 51 feature-seed comparisons for each of three mask patterns. The time-aware graph wins 25, 32, and 33; interpolation wins 24, 19, and 8; the original graph wins 2, 0, and 4; the median or mode baseline wins 0, 0, and 6.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #26364f; }
+    .title { font-size: 30px; font-weight: 700; fill: #17233a; }
+    .subtitle { font-size: 17px; fill: #53647d; }
+    .axis { font-size: 15px; fill: #53647d; }
+    .row { font-size: 19px; }
+    .count { font-size: 16px; font-weight: 700; fill: #fff; text-anchor: middle; dominant-baseline: middle; }
+    .legend { font-size: 16px; }
+    .note { font-size: 15px; fill: #53647d; }
+  </style>
+  <rect width="1200" height="650" fill="#f8fafc"/>
+  <text class="title" x="48" y="58">Whole-day masks favor the time-aware graph</text>
+  <text class="subtitle" x="48" y="88">Feature-level primary-metric winners; 51 comparisons per mask across seeds 41, 53, and 67</text>
+
+  <g stroke="#d4dce8" stroke-width="1">
+    <line x1="280" y1="135" x2="280" y2="465"/>
+    <line x1="450" y1="135" x2="450" y2="465"/>
+    <line x1="620" y1="135" x2="620" y2="465"/>
+    <line x1="790" y1="135" x2="790" y2="465"/>
+    <line x1="960" y1="135" x2="960" y2="465"/>
+    <line x1="1130" y1="135" x2="1130" y2="465"/>
+  </g>
+  <g class="axis" text-anchor="middle">
+    <text x="280" y="490">0</text><text x="450" y="490">10</text>
+    <text x="620" y="490">20</text><text x="790" y="490">30</text>
+    <text x="960" y="490">40</text><text x="1130" y="490">50</text>
+  </g>
+  <line x1="280" y1="465" x2="1130" y2="465" stroke="#9aa9bd" stroke-width="2"/>
+  <text class="row" x="250" y="204" text-anchor="end">Random cell</text>
+  <text class="row" x="250" y="314" text-anchor="end">Random day</text>
+  <text class="row" x="250" y="424" text-anchor="end">Contiguous day block</text>
+
+  <g>
+    <rect x="280" y="165" width="425" height="56" fill="#7042bd"/>
+    <rect x="705" y="165" width="34" height="56" fill="#3279a6"/>
+    <rect x="739" y="165" width="408" height="56" fill="#278c73"/>
+    <text class="count" fill="#fff" x="492.5" y="193">25</text>
+    <text class="count" fill="#fff" x="943" y="193">24</text>
+
+    <rect x="280" y="275" width="544" height="56" fill="#7042bd"/>
+    <rect x="824" y="275" width="323" height="56" fill="#278c73"/>
+    <text class="count" fill="#fff" x="552" y="303">32</text>
+    <text class="count" fill="#fff" x="985.5" y="303">19</text>
+
+    <rect x="280" y="385" width="561" height="56" fill="#7042bd"/>
+    <rect x="841" y="385" width="68" height="56" fill="#3279a6"/>
+    <rect x="909" y="385" width="136" height="56" fill="#278c73"/>
+    <rect x="1045" y="385" width="102" height="56" fill="#8b929b"/>
+    <text class="count" fill="#fff" x="560.5" y="413">33</text>
+    <text class="count" fill="#fff" x="977" y="413">8</text>
+    <text class="count" fill="#fff" x="1096" y="413">6</text>
+  </g>
+
+  <text class="axis" x="705" y="526" text-anchor="middle">Feature-seed wins (51 comparisons per mask)</text>
+  <g class="legend">
+    <rect x="158" y="557" width="18" height="18" fill="#7042bd"/>
+    <text x="185" y="572">Time-aware residual graph</text>
+    <rect x="452" y="557" width="18" height="18" fill="#3279a6"/>
+    <text x="479" y="572">Original participant/day GNN</text>
+    <rect x="785" y="557" width="18" height="18" fill="#278c73"/>
+    <text x="812" y="572">Within-person interpolation</text>
+    <rect x="158" y="590" width="18" height="18" fill="#8b929b"/>
+    <text x="185" y="605">Training median/mode</text>
+  </g>
+  <text class="note" x="48" y="635">Counts summarize feature-level winners, not effect size or statistical significance. Feature types use their appropriate primary metrics.</text>
+</svg>
