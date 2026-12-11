@@ -149,7 +149,7 @@ def _table(header, rows):
 # -- Experiment 1: masked reconstruction ---------------------------------------
 def run_imputation_cv(
     dataset, folds=5, seed=41, mask_rate=0.2, max_steps=400, hidden=48,
-    include_branch_gnn=True, variants=tuple(GRAPH_VARIANTS), log=None,
+    include_branch_gnn=True, variants=tuple(GRAPH_VARIANTS), log=None, branch_epochs=35,
 ):
     rows = dataset["rows"]
     test_folds = _folds(sorted({row["participant"] for row in rows}), folds, seed)
@@ -158,6 +158,7 @@ def run_imputation_cv(
     methods += ["branch_heterogeneous_gnn"] if include_branch_gnn else []
     records = {p: {m: defaultdict(list) for m in methods} for p in MASK_PATTERNS}
     training = defaultdict(list)
+    branch_training = []
 
     for fold_number, test_participants in enumerate(test_folds):
         started = time.time()
@@ -171,15 +172,29 @@ def run_imputation_cv(
             model = models[name] = TemporalGraphImputer(
                 hidden=hidden, max_steps=max_steps, seed=seed + fold_number, **GRAPH_VARIANTS[name],
             ).fit(fit_rows)
+            validation_history = model.history
             training[name].append({
-                "steps": model.history[-1][0] if model.history else 0,
+                "steps": validation_history[-1][0] if validation_history else 0,
+                "best_validation_step": (
+                    min(validation_history, key=lambda record: record[2])[0]
+                    if validation_history else 0
+                ),
+                "final_validation_loss": (
+                    validation_history[-1][2] if validation_history else None
+                ),
                 "interpolation_prior": bool(model.selected_interpolation),
                 "inner_validation_loss": {k: round(v, 4) for k, v in model.candidate_losses.items()},
             })
         if include_branch_gnn:
-            models["branch_heterogeneous_gnn"] = HeterogeneousGraphImputer(
+            branch_model = HeterogeneousGraphImputer(
                 fit_rows, embedding_dim=24, seed=seed + fold_number
-            ).fit(epochs=35, mask_rate=mask_rate)
+            ).fit(epochs=branch_epochs, mask_rate=mask_rate)
+            models["branch_heterogeneous_gnn"] = branch_model
+            branch_training.append({
+                "epochs": branch_model.training_epochs,
+                "first_masked_loss": branch_model.training_loss_history[0],
+                "last_masked_loss": branch_model.training_loss_history[-1],
+            })
         global_predictions = {f: _global_prediction(f, fit_rows) for f in SELF_REPORT_FIELDS}
 
         for pattern_number, pattern in enumerate(MASK_PATTERNS):
@@ -211,7 +226,8 @@ def run_imputation_cv(
         "evaluation": {
             "participants": dataset["participant_count"], "rows": dataset["row_count"],
             "folds": folds, "seed": seed, "mask_rate": mask_rate, "max_steps": max_steps,
-            "hidden_dim": hidden, "per_fold_training": dict(training),
+            "hidden_dim": hidden, "branch_epochs": branch_epochs,
+            "per_fold_training": dict(training), "branch_training": branch_training,
             "reference_method": REFERENCE_METHOD,
         },
         "patterns": {},
@@ -265,8 +281,9 @@ def imputation_to_markdown(summary):
         "Aggregate-only participant-held-out evaluation of artificially masked observed values.", "",
         f"- Participants: {evaluation['participants']}; daily rows: {evaluation['rows']}; "
         f"folds: {evaluation['folds']}; seed: {evaluation['seed']}; mask rate: {evaluation['mask_rate']}",
-        f"- Graph imputer: hidden {evaluation['hidden_dim']}, up to {evaluation['max_steps']} Adam "
-        "steps, early stopping on inner held-out training participants",
+        f"- Time-aware graph imputer: hidden {evaluation['hidden_dim']}, up to "
+        f"{evaluation['max_steps']} Adam steps, early stopping on inner held-out training participants",
+        f"- Original heterogeneous graph: {evaluation['branch_epochs']} masked-reconstruction epochs",
         "- Improvement = interpolation error minus method error (method F1 minus interpolation F1), "
         "per participant; positive favours the method. CI: participant bootstrap 95%.",
         "- Interpolation prior chosen per fold by inner-validation loss (`auto` variants):",
@@ -603,6 +620,11 @@ def main():
     parser.add_argument("--mask-rate", type=float, default=0.2)
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--hidden", type=int, default=48)
+    parser.add_argument("--branch-epochs", type=int, default=35,
+                        help="training epochs for the original heterogeneous graph")
+    parser.add_argument("--variants", nargs="+", choices=tuple(GRAPH_VARIANTS),
+                        default=tuple(GRAPH_VARIANTS),
+                        help="time-aware graph variants to evaluate")
     parser.add_argument("--synthetic-participants", type=int, default=30)
     parser.add_argument("--no-branch-gnn", action="store_true", help="skip the previous NumPy GNN")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -615,11 +637,14 @@ def main():
     def log(message):
         print(message, file=sys.stderr, flush=True)
 
-    common = dict(folds=args.folds, seed=args.seed, max_steps=args.max_steps, hidden=args.hidden, log=log)
+    common = dict(
+        folds=args.folds, seed=args.seed, max_steps=args.max_steps, hidden=args.hidden, log=log,
+    )
     outputs = {}
     if args.experiment in ("imputation", "both"):
         outputs["imputation"] = run_imputation_cv(
-            dataset, mask_rate=args.mask_rate, include_branch_gnn=not args.no_branch_gnn, **common)
+            dataset, mask_rate=args.mask_rate, include_branch_gnn=not args.no_branch_gnn,
+            branch_epochs=args.branch_epochs, variants=args.variants, **common)
     if args.experiment in ("surge", "both"):
         outputs["surge"] = run_surge_cv(dataset, block_rate=args.mask_rate, **common)
     if args.format == "json":

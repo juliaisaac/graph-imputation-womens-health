@@ -16,6 +16,7 @@ from temporal_graph_experiments import (
 from temporal_graph_imputer import (
     CYCLE_BUCKETS,
     UNKNOWN_BUCKET,
+    FeatureCodec,
     TemporalGraphImputer,
     cycle_buckets,
     group_structure,
@@ -147,6 +148,22 @@ class ImputerTests(unittest.TestCase):
         self.assertEqual(list(fixed.candidate_losses), ["no_interpolation_prior"])
         self.assertFalse(fixed.selected_interpolation)
 
+    def test_inner_validation_rows_do_not_fit_feature_codec(self):
+        seed = 19
+        model = TemporalGraphImputer(max_steps=0, hidden=8, seed=seed)
+        model.codec = FeatureCodec(self.fit_rows, model.features)
+        train_participants, _, _, _ = model._inner_split(self.fit_rows)
+        expected = model.codec.stats["lh"]["mean"]
+        validation = set({r["participant"] for r in self.fit_rows}) - set(train_participants)
+        perturbed = copy.deepcopy(self.fit_rows)
+        for row in perturbed:
+            if row["participant"] in validation and row["values"]["lh"] is not None:
+                row["values"]["lh"] += 1000.0
+        other = TemporalGraphImputer(max_steps=0, hidden=8, seed=seed)
+        other.codec = FeatureCodec(perturbed, other.features)
+        other._inner_split(perturbed)
+        self.assertAlmostEqual(other.codec.stats["lh"]["mean"], expected)
+
     def test_predictions_are_typed(self):
         prediction = self.model.predict(self.test_rows[:3])[0]
         self.assertIsInstance(prediction["lh"], float)
@@ -186,6 +203,22 @@ class EndToEndTests(unittest.TestCase):
         entry = imputation["patterns"]["random_day"]["cramps"]["methods"]["temporal_graph"]
         self.assertIsNotNone(entry["mean"])
         self.assertIn("improvement_vs_interpolation", entry)
+        branch = run_imputation_cv(
+            dataset, folds=2, max_steps=0, hidden=8, branch_epochs=1,
+            variants=(),
+        )
+        self.assertEqual(branch["evaluation"]["branch_epochs"], 1)
+        self.assertEqual(
+            [fold["epochs"] for fold in branch["evaluation"]["branch_training"]],
+            [1, 1],
+        )
+        self.assertTrue(all(
+            np.isfinite(fold["last_masked_loss"])
+            for fold in branch["evaluation"]["branch_training"]
+        ))
+        self.assertIsNotNone(
+            branch["patterns"]["random_day"]["cramps"]["methods"]["branch_heterogeneous_gnn"]["mean"]
+        )
         surge = run_surge_cv(dataset, folds=2, max_steps=4, hidden=8, lstm_seeds=1)
         self.assertIn("natural/temporal_graph", surge["results"])
 

@@ -616,6 +616,7 @@ class HeterogeneousGraphImputer:
             )
             self.readout_biases[feature] = np.zeros(output_count)
         self.training_epochs = 0
+        self.training_loss_history = []
 
     def _observed_mask(self, rows):
         return np.asarray([
@@ -885,6 +886,7 @@ class HeterogeneousGraphImputer:
         if not 0 < mask_rate < 1:
             raise ValueError("mask_rate must be strictly between zero and one")
         rng = np.random.default_rng(2027)
+        self.training_loss_history = []
         observed_mask = self._observed_mask(self.fit_rows)
         if not observed_mask.any():
             raise ValueError("training split has no observed feature values")
@@ -938,6 +940,7 @@ class HeterogeneousGraphImputer:
             if not active_features:
                 continue
 
+            feature_losses = []
             for feature_index, feature in enumerate(self.features):
                 selected = artificial_targets[:, feature_index]
                 if not selected.any():
@@ -945,6 +948,9 @@ class HeterogeneousGraphImputer:
                 kind = _feature_type(feature)
                 logits = state @ self.readout_weights[feature] + self.readout_biases[feature]
                 if kind == "continuous":
+                    feature_losses.append(float(np.mean(
+                        (logits[selected, 0] - target_values[selected, feature_index]) ** 2
+                    )))
                     delta = np.zeros(row_count, dtype=np.float64)
                     delta[selected] = (
                         logits[selected, 0] - target_values[selected, feature_index]
@@ -954,6 +960,10 @@ class HeterogeneousGraphImputer:
                     state_gradient += delta[:, None] * self.readout_weights[feature][:, 0]
                 else:
                     probabilities = self._softmax(logits)
+                    feature_losses.append(float(-np.mean(np.log(np.maximum(
+                        probabilities[selected, target_codes[selected, feature_index]],
+                        1e-12,
+                    )))))
                     delta = np.zeros_like(probabilities)
                     selected_indices = np.flatnonzero(selected)
                     delta[selected_indices] = probabilities[selected_indices]
@@ -963,6 +973,7 @@ class HeterogeneousGraphImputer:
                     bias_gradients[feature] = delta.sum(axis=0)
                     state_gradient += delta @ self.readout_weights[feature].T
 
+            self.training_loss_history.append(float(np.mean(feature_losses)))
             encoder_gradients = self._backprop_encoder(
                 state_gradient, cache, visible_mask, numeric_inputs, category_inputs
             )

@@ -541,6 +541,7 @@ class TemporalGraphImputer:
         train_rows = [row for row in fit_rows if row["participant"] not in validation]
         if not validation:
             return train_participants, train_rows, None, None
+        self.codec = FeatureCodec(train_rows, self.features)
         ordered = train_rows + [row for row in fit_rows if row["participant"] in validation]
         graph = self._graph(ordered, np.arange(len(ordered)) < len(train_rows))
         masks = [
