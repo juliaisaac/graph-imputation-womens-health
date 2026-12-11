@@ -320,7 +320,7 @@ python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
 
 The reconstruction runner uses NumPy and PyTorch; neither experiment requires PyG. Keep the ZIP, inventories, logs, and per-participant outputs outside Git.
 
-The [Model 1 and Model 2 Colab notebook](COLAB LINK) walks through both models on synthetic data: it fits Model 1, builds Model 2's graph step by step (interpolation prior, temporal edges, cycle prototypes), checks that an untrained Model 2 reproduces interpolation, and runs both experiments. It never reads the restricted archive.
+The [Model 1 and Model 2 Colab notebook](https://colab.research.google.com/drive/1ssEPHGiVk4xJgQ0rEjFHksC7HdoTvXlv?usp=sharing) walks through both models on synthetic data: it fits Model 1, builds Model 2's graph step by step (interpolation prior, temporal edges, cycle prototypes), checks that an untrained Model 2 reproduces interpolation, and runs both experiments. It never reads the restricted archive.
 
 A second [synthetic-only PyG notebook](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/main/reports/mcphases_graph_imputation_colab.ipynb) demonstrates the PyG graph, missing-calendar-day edge checks, hidden-target leakage assertions, participant-grouped validation-based early stopping, a matched train-only baseline, and participant/temporal edge ablations. It creates toy values in memory and never reads the restricted archive. Its saved outputs are a code demonstration, not an mcPHASES result.
 
