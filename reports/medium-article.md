@@ -12,7 +12,7 @@ This project asks two bounded questions. First: can a model reconstruct values t
 
 The long-run reconstruction comparison evaluates two graph designs and two simple baselines in three repeated five-fold participant-held-out runs. The time-aware residual graph wins most often on whole-day masks and generally beats the original graph, while interpolation remains nearly tied with it on random-cell masks. All 15 time-aware fits stop by validation patience before the 1,200-step cap; this improves the training-budget evidence but does not establish generalization beyond these 42 participants.
 
-The downstream hormone-prediction numbers later in this article come from a separate earlier analysis; they were not rerun as part of this longer reconstruction experiment.
+The downstream hormone-prediction numbers later in this article come from a separate earlier analysis; they were not rerun as part of this longer reconstruction experiment. A separate downstream check of the time-aware model, LH-surge detection from filled self-reports, found no clear benefit over simple fills.
 
 ## The data and the two tasks
 
@@ -33,9 +33,9 @@ Why consider a graph? A day can draw context from its other visible fields, near
 
 ## Two architectures, two ways to explain a missing value
 
-The comparison is between two complete imputation systems, not a controlled experiment that changes only one graph edge. Both use the same 17 input fields and typed targets, but they encode context, form decoder heads, optimize different losses, and regularize training differently.
+We call the original multi-relational participant/day GNN **Model 1** and the time-aware residual graph imputer **Model 2**. The comparison is between two complete imputation systems, not a controlled experiment that changes only one graph edge. Both use the same 17 input fields and typed targets, but they encode context, form decoder heads, optimize different losses, and regularize training differently.
 
-| Design choice | Original multi-relational participant/day GNN | Time-aware residual graph imputer |
+| Design choice | Model 1: original multi-relational participant/day GNN | Model 2: time-aware residual graph imputer |
 |---|---|---|
 | **Basic units** | Visible, typed feature values feed daily nodes. Daily states pool into participant nodes. | One state per observed day is encoded from its visible typed values, explicit visibility flags, calendar-gap features, and cycle cues. |
 | **Within-person context** | Adjacent calendar-day rows exchange messages; no edge jumps over a missing day. The implementation uses a temporal-neighbor aggregate. | Two edge-conditioned temporal-attention layers connect rows in the same participant × interval within seven study days. Edge attributes encode signed and absolute day gaps. |
@@ -194,8 +194,8 @@ Across the three runs, the evaluation scores 35,112 random-cell targets, 34,920 
 
 | Model | Training and selection settings |
 |---|---|
-| Original multi-relational GNN | 24-dimensional embeddings; 200 fixed training epochs; each epoch uses random-cell masks over 20% of observed fit cells for self-supervision; learning rate 0.01. No test-based selection or early stopping. Fit-only masked loss is logged as a convergence diagnostic. |
-| Time-aware residual graph | 48 hidden units; Adam at 0.003; up to 1,200 optimizer steps. Each step queries about 30% of training participants and masks 10–40% of their observed cells using the three patterns. A participant-held-out 20% inner split evaluates every 10 steps; patience is 8 checks. The interpolation prior is selected on that same inner validation set. |
+| Model 1: original multi-relational GNN | 24-dimensional embeddings; 200 fixed training epochs; each epoch uses random-cell masks over 20% of observed fit cells for self-supervision; learning rate 0.01. No test-based selection or early stopping. Fit-only masked loss is logged as a convergence diagnostic. |
+| Model 2: time-aware residual graph | 48 hidden units; Adam at 0.003; up to 1,200 optimizer steps. Each step queries about 30% of training participants and masks 10–40% of their observed cells using the three patterns. A participant-held-out 20% inner split evaluates every 10 steps; patience is 8 checks. The interpolation prior is selected on that same inner validation set. |
 
 The two systems use different typed losses, as described above; raw training losses are therefore not comparable across architectures. The fixed-epoch GNN has no validation-based checkpoint selection. The time-aware model's validation-selected candidate uses the interpolation prior in all 15 outer-fold fits. Its best validation steps range from 390 to 850, and the fits stop between 470 and 930 steps—every one before the 1,200-step cap. This suggests the cap is no longer binding under this setup, but early stopping on one inner split does not prove convergence. For the original GNN, fit-only masked loss fell 40.5–45.6% across the 15 fits (median reduction 42.7%); that training diagnostic does not establish generalization or a validation plateau.
 
@@ -209,7 +209,7 @@ The reference baselines are fit-participant median/mode and within-participant t
 
 The table counts the best primary metric for each feature in each seed: 17 features × 3 seeds = 51 feature-seed comparisons per mask. Lower error is better for MAE and ordinal MAE; higher is better for macro-F1.
 
-| Mask pattern | Time-aware residual graph | Original participant/day GNN | Within-person interpolation | Training median/mode |
+| Mask pattern | Model 2: time-aware residual graph | Model 1: original participant/day GNN | Within-person interpolation | Training median/mode |
 |---|---:|---:|---:|---:|
 | Random cell | 25 / 51 | 2 / 51 | 24 / 51 | 0 / 51 |
 | Random day | 32 / 51 | 0 / 51 | 19 / 51 | 0 / 51 |
@@ -223,7 +223,7 @@ In direct feature-by-feature comparisons between the two graph models, the time-
 
 For a scale-specific example, the following are the mean ± SD across three seed-level, participant-equal MAEs for random-day masking, in native device units:
 
-| Feature | Time-aware residual graph | Original participant/day GNN | Within-person interpolation | Training median/mode |
+| Feature | Model 2: time-aware residual graph | Model 1: original participant/day GNN | Within-person interpolation | Training median/mode |
 |---|---:|---:|---:|---:|
 | LH | 2.598 ± 0.154 | 2.848 ± 0.122 | 2.942 ± 0.066 | 3.312 ± 0.239 |
 | Estrogen | 50.484 ± 0.551 | 57.393 ± 1.106 | 52.266 ± 1.098 | 69.061 ± 0.794 |
@@ -232,6 +232,21 @@ For a scale-specific example, the following are the mean ± SD across three seed
 These examples show both the opportunity and the caution. Under random-day masking, the time-aware system has lower mean MAE than the original GNN and interpolation on all three continuous hormone fields; PdG remains exploratory and sparse. In the 51 feature-seed comparisons, interpolation is still best on 24 random-cell and 19 random-day outcomes. Keep interpolation as the baseline to beat rather than claiming a universal graph win. The ± values above describe variation across the three seed-level means, not participant-level uncertainty or a formal inferential interval.
 
 These are descriptive participant-held-out results on the same 42 people across three split/mask seeds, not an external validation cohort or a significance test. Because the encoders, losses, and regularization differ, the observed advantage belongs to the complete time-aware residual system; it does not isolate a causal benefit from temporal attention alone.
+
+## Does Model 2's filling help detect LH surges?
+
+Better reconstruction does not guarantee more useful filled values, so we tested Model 2 on a downstream task. A day is labelled an LH-surge day when device LH is at least 2.5 times the participant's median LH for that interval. A bidirectional LSTM (three seeds averaged) reads each participant's sequence of self-reports, original missingness flags and day gaps, and scores every day; hormones are never inputs. The self-reports are filled by median/mode, interpolation or Model 2, and each fill is scored as logged and after hiding an extra contiguous 20% block of self-reports in held-out participants. This run uses five participant-held-out folds with seed 41: 42 participants, 5,339 scored days and 397 surge days. Validation kept Model 2's interpolation prior in all five folds.
+
+| Days scored | Median/mode | Interpolation | Model 2 |
+|---|---:|---:|---:|
+| All days, as logged | 0.688 | 0.699 | 0.694 |
+| All days, extra block hidden | 0.650 | 0.666 | 0.662 |
+| Days inside the extra block (58 surge days) | 0.630 | 0.590 | 0.595 |
+| Days with no self-report (as logged) | 0.504 | 0.527 | 0.508 |
+
+*Table: AUROC for surge-day detection; 0.5 is chance.*
+
+Compared with median/mode, Model 2 changed AUROC by +0.005 (participant bootstrap 95% CI −0.016 to +0.025) as logged and by +0.012 (−0.012 to +0.035) with the extra block hidden; interpolation changed it by +0.011 (−0.011 to +0.032) and +0.015 (−0.008 to +0.040). No fill clearly helps. Self-reports carry a modest surge signal (AUROC about 0.69), and on days with no self-report every fill is close to chance: filling a gap does not recover the symptom changes around a surge. Inside the hidden block, the plain median/mode fill scores highest, possibly because smoothed fills blur those changes, but with 58 surge days that difference is not reliable. Device-measured LH defines the label, so this is not a clinical ovulation test.
 
 ## Separate earlier analysis: does GNN-imputed self-report help predict hormone values?
 
@@ -270,6 +285,7 @@ Important limits shape that recommendation:
 - **Training budget:** all 15 time-aware fits stopped by validation patience before the 1,200-step cap, with best points between steps 390 and 850. The original model's fit-only loss declined over 200 epochs, but it has no validation-based stopping. These diagnostics are reassuring about the chosen budget, not proof of convergence or generalization.
 - **Different objectives:** the models use different decoder heads, losses, and regularization, so this is a comparison of complete systems, not an isolated test of one graph relation.
 - **Uneven coverage and target validity:** PdG has limited coverage and all hormone targets are device-measured, not lab-confirmed ground truth.
+- **No downstream gain shown:** in the LH-surge check, no fill (Model 2, interpolation or median/mode) clearly beat another.
 - **No pregnancy prediction:** no pregnancy outcomes were used, inferred, or predicted.
 
 The result is a measured preference for the time-aware graph over the original peer GNN, paired with a conservative operational recommendation: keep simple interpolation as the baseline until the advantage survives a larger, independent participant sample and an external validation study.
@@ -287,6 +303,13 @@ for seed in 41 53 67; do
 done
 ```
 
+The LH-surge check uses:
+
+```bash
+python3 temporal_graph_experiments.py --archive /secure/local/path/mcphases.zip \
+  --experiment surge --folds 5 --seed 41 --format markdown
+```
+
 The separate, earlier hormone-prediction comparison, including exploratory PdG, uses:
 
 ```bash
@@ -297,7 +320,9 @@ python3 mcphases_imputation.py /secure/local/path/mcphases.zip \
 
 The reconstruction runner uses NumPy and PyTorch; neither experiment requires PyG. Keep the ZIP, inventories, logs, and per-participant outputs outside Git.
 
-The [synthetic-only Colab notebook](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/main/reports/mcphases_graph_imputation_colab.ipynb) demonstrates the PyG graph, missing-calendar-day edge checks, hidden-target leakage assertions, participant-grouped validation-based early stopping, a matched train-only baseline, and participant/temporal edge ablations. It creates toy values in memory and never reads the restricted archive. Its saved outputs are a code demonstration, not an mcPHASES result.
+The [Model 1 and Model 2 Colab notebook](COLAB LINK) walks through both models on synthetic data: it fits Model 1, builds Model 2's graph step by step (interpolation prior, temporal edges, cycle prototypes), checks that an untrained Model 2 reproduces interpolation, and runs both experiments. It never reads the restricted archive.
+
+A second [synthetic-only PyG notebook](https://colab.research.google.com/github/juliaisaac/graph-imputation-womens-health/blob/main/reports/mcphases_graph_imputation_colab.ipynb) demonstrates the PyG graph, missing-calendar-day edge checks, hidden-target leakage assertions, participant-grouped validation-based early stopping, a matched train-only baseline, and participant/temporal edge ablations. It creates toy values in memory and never reads the restricted archive. Its saved outputs are a code demonstration, not an mcPHASES result.
 
 ## References
 
